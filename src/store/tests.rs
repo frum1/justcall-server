@@ -1,0 +1,951 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use super::*;
+
+const PASSWORD: &str = "correct horse battery";
+
+/// Уникальный путь во временном каталоге: тесты идут параллельно.
+fn temp_path(tag: &str) -> PathBuf {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "justcall-store-{}-{}-{tag}.db",
+        std::process::id(),
+        n
+    ));
+    path
+}
+
+/// Убирает базу вместе с журналами WAL.
+fn cleanup(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(name));
+    }
+}
+
+fn uid(s: &str) -> UserId {
+    UserId::new(s).expect("valid login")
+}
+
+/// Учётные данные только что заведённого пользователя: версия пароля 1.
+fn fresh(role: Role) -> Credentials {
+    Credentials {
+        role,
+        password_version: 1,
+    }
+}
+
+/// alice (обычный) и root (админ) в базе в памяти.
+fn seeded() -> Store {
+    let store = Store::in_memory().expect("in-memory store");
+    store.add(uid("alice"), PASSWORD, Role::User).unwrap();
+    store.add(uid("root"), PASSWORD, Role::Admin).unwrap();
+    store
+}
+
+// -------------------------------------------------------------------- пароли
+
+#[test]
+fn hash_verifies_only_the_right_password() {
+    let hash = hash_password(PASSWORD).unwrap();
+    assert!(verify_password(&hash, PASSWORD));
+    assert!(!verify_password(&hash, "correct horse batterx"));
+    assert!(!verify_password(&hash, ""));
+}
+
+#[test]
+fn hash_is_salted() {
+    let a = hash_password(PASSWORD).unwrap();
+    let b = hash_password(PASSWORD).unwrap();
+    assert_ne!(a, b, "одинаковые пароли обязаны давать разные хеши");
+}
+
+#[test]
+fn plaintext_never_appears_in_the_hash() {
+    let hash = hash_password("swordfish-swordfish").unwrap();
+    assert!(!hash.contains("swordfish"));
+    assert!(hash.starts_with("$argon2"));
+}
+
+#[test]
+fn password_policy() {
+    assert!(check_password("1234567").is_err(), "короткий");
+    assert!(check_password("12345678").is_ok());
+    assert!(
+        check_password(&"x".repeat(MAX_PASSWORD_LEN + 1)).is_err(),
+        "длинный"
+    );
+    assert!(matches!(
+        hash_password("short"),
+        Err(StoreError::WeakPassword { .. })
+    ));
+}
+
+#[test]
+fn broken_hash_does_not_panic() {
+    assert!(!verify_password("не хеш вовсе", PASSWORD));
+}
+
+// ------------------------------------------------------------- пользователи
+
+#[test]
+fn add_list_and_remove() {
+    let store = seeded();
+
+    assert_eq!(store.count().unwrap(), 2);
+    assert_eq!(store.get(&uid("root")).unwrap().unwrap().role, Role::Admin);
+    assert!(matches!(
+        store.add(uid("alice"), PASSWORD, Role::User),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+
+    // Список отсортирован по логину: на это опирается и справочник, и CLI.
+    let logins: Vec<String> = store
+        .list()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| id.to_string())
+        .collect();
+    assert_eq!(logins, vec!["alice", "root"]);
+
+    store.remove(&uid("alice")).unwrap();
+    assert!(matches!(
+        store.remove(&uid("alice")),
+        Err(StoreError::NoSuchUser { .. })
+    ));
+    assert_eq!(store.count().unwrap(), 1);
+    assert!(store.get(&uid("alice")).unwrap().is_none());
+}
+
+/// Их ровно один, и он главный: второго `add` с `--admin` не пройдёт, пока
+/// первый на месте, а без него — заводится как обычно.
+#[test]
+fn only_one_admin_is_allowed() {
+    let store = seeded(); // alice: user, root: admin
+
+    assert!(matches!(
+        store.add(uid("carol"), PASSWORD, Role::Admin),
+        Err(StoreError::AdminAlreadyExists)
+    ));
+    assert!(store.get(&uid("carol")).unwrap().is_none(), "не завёлся");
+
+    assert!(matches!(
+        store.set_role(&uid("alice"), Role::Admin),
+        Err(StoreError::AdminAlreadyExists)
+    ));
+    assert_eq!(store.get(&uid("alice")).unwrap().unwrap().role, Role::User);
+
+    // Переназначение той же роли тому же человеку — не второй админ.
+    store.set_role(&uid("root"), Role::Admin).unwrap();
+
+    // Понижение освобождает место для другого.
+    store.set_role(&uid("root"), Role::User).unwrap();
+    store.set_role(&uid("alice"), Role::Admin).unwrap();
+    assert_eq!(store.get(&uid("alice")).unwrap().unwrap().role, Role::Admin);
+}
+
+#[test]
+fn changes_to_a_missing_user_are_refused() {
+    let store = seeded();
+    let ghost = uid("nobody");
+    assert!(matches!(
+        store.set_password(&ghost, "another-password"),
+        Err(StoreError::NoSuchUser { .. })
+    ));
+    assert!(matches!(
+        store.set_role(&ghost, Role::Admin),
+        Err(StoreError::NoSuchUser { .. })
+    ));
+    assert!(matches!(
+        store.set_disabled(&ghost, true),
+        Err(StoreError::NoSuchUser { .. })
+    ));
+}
+
+#[test]
+fn survives_a_round_trip_through_the_file() {
+    let path = temp_path("roundtrip");
+    {
+        let store = Store::open(&path).unwrap();
+        store.add(uid("alice"), PASSWORD, Role::User).unwrap();
+        store.add(uid("root"), PASSWORD, Role::Admin).unwrap();
+        store.set_disabled(&uid("alice"), true).unwrap();
+    }
+
+    let reopened = Store::open(&path).unwrap();
+    let alice = reopened
+        .get(&uid("alice"))
+        .unwrap()
+        .expect("alice survived");
+    assert!(alice.disabled);
+    assert_eq!(alice.role, Role::User);
+    assert!(alice.created_at > 0);
+    assert_eq!(alice.password_version, 1);
+    assert!(verify_password(&alice.password_hash, PASSWORD));
+    assert_eq!(
+        reopened.get(&uid("root")).unwrap().unwrap().role,
+        Role::Admin
+    );
+
+    cleanup(&path);
+}
+
+#[test]
+fn a_new_database_is_private() {
+    let path = temp_path("perms");
+    let _store = Store::open(&path).unwrap();
+    assert!(path.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "права {:o}", mode & 0o777);
+    }
+
+    cleanup(&path);
+}
+
+#[test]
+fn a_database_from_the_future_is_refused() {
+    let path = temp_path("version");
+    {
+        let store = Store::open(&path).unwrap();
+        let conn = store.lock();
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+    }
+    assert!(matches!(
+        Store::open(&path),
+        Err(StoreError::Version { .. })
+    ));
+    cleanup(&path);
+}
+
+#[test]
+fn verifying_credentials() {
+    let store = seeded();
+
+    assert_eq!(
+        store.verify(&uid("alice"), PASSWORD),
+        Verdict::Ok(fresh(Role::User))
+    );
+    assert_eq!(
+        store.verify(&uid("root"), PASSWORD),
+        Verdict::Ok(fresh(Role::Admin))
+    );
+    assert_eq!(
+        store.verify(&uid("alice"), "wrong"),
+        Verdict::BadCredentials
+    );
+    assert_eq!(
+        store.verify(&uid("nobody"), PASSWORD),
+        Verdict::BadCredentials,
+        "несуществующий логин неотличим от неверного пароля"
+    );
+}
+
+#[test]
+fn disabled_user_is_rejected_but_only_with_the_right_password() {
+    let store = seeded();
+    store.set_disabled(&uid("alice"), true).unwrap();
+
+    assert_eq!(store.verify(&uid("alice"), PASSWORD), Verdict::Disabled);
+    // Иначе по ответу видно, что учётная запись существует.
+    assert_eq!(
+        store.verify(&uid("alice"), "wrong"),
+        Verdict::BadCredentials
+    );
+}
+
+#[test]
+fn changing_a_password_bumps_the_version() {
+    let store = seeded();
+    assert_eq!(
+        store.get(&uid("alice")).unwrap().unwrap().password_version,
+        1,
+        "версия ставится при заведении"
+    );
+
+    // Счётчик, а не время: смена пароля обязана менять версию даже в ту же
+    // секунду, в которую был выдан токен.
+    store
+        .set_password(&uid("alice"), "another-password")
+        .unwrap();
+    assert_eq!(
+        store.get(&uid("alice")).unwrap().unwrap().password_version,
+        2
+    );
+    store
+        .set_password(&uid("alice"), "third-password-1")
+        .unwrap();
+    assert_eq!(
+        store.get(&uid("alice")).unwrap().unwrap().password_version,
+        3
+    );
+    assert_eq!(
+        store.verify(&uid("alice"), PASSWORD),
+        Verdict::BadCredentials
+    );
+}
+
+// --------------------------------------------------------- номера и контакты
+
+fn phone(raw: &str) -> Phone {
+    Phone::new(raw).expect("valid phone")
+}
+
+/// Двое, вписавшие номера друг друга, — минимальная рабочая конфигурация.
+fn acquainted() -> Store {
+    let store = seeded();
+    store.add(uid("bob"), PASSWORD, Role::User).unwrap();
+    store
+        .set_phone(&uid("alice"), Some(&phone("+7 900 111")))
+        .unwrap();
+    store
+        .set_phone(&uid("bob"), Some(&phone("+7 900 222")))
+        .unwrap();
+    store
+        .add_contact(&uid("alice"), &phone("+7 900 222"))
+        .unwrap();
+    store
+        .add_contact(&uid("bob"), &phone("+7 900 111"))
+        .unwrap();
+    store
+}
+
+#[test]
+fn a_phone_number_is_only_its_digits() {
+    assert_eq!(phone("+7 (900) 123-45-67").as_str(), "79001234567");
+    assert_eq!(phone("79001234567"), phone("+7 900 123 45 67"));
+    // Буквы означают, что человек ввёл не номер: выкидывать их молча нельзя.
+    assert!(Phone::new("+7 900 ALO-CALL").is_err());
+    assert!(Phone::new("1234").is_err(), "слишком коротко");
+    assert!(Phone::new(&"9".repeat(21)).is_err(), "слишком длинно");
+}
+
+#[test]
+fn a_number_belongs_to_one_account() {
+    let store = seeded();
+    store
+        .set_phone(&uid("alice"), Some(&phone("79001234567")))
+        .unwrap();
+    assert!(matches!(
+        store.set_phone(&uid("root"), Some(&phone("+7 900 123-45-67"))),
+        Err(StoreError::PhoneTaken)
+    ));
+
+    // Освободившийся номер можно занять снова.
+    store.set_phone(&uid("alice"), None).unwrap();
+    store
+        .set_phone(&uid("root"), Some(&phone("79001234567")))
+        .unwrap();
+    assert_eq!(
+        store.get(&uid("root")).unwrap().unwrap().phone,
+        Some(phone("79001234567"))
+    );
+}
+
+#[test]
+fn contacts_are_a_set_of_numbers() {
+    let store = seeded();
+    assert!(
+        store
+            .add_contact(&uid("alice"), &phone("79001112233"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .add_contact(&uid("alice"), &phone("+7 900 111 22 33"))
+            .unwrap(),
+        "тот же номер в другой записи — не новый контакт"
+    );
+    assert_eq!(
+        store.contacts(&uid("alice")).unwrap(),
+        vec![phone("79001112233")]
+    );
+
+    assert!(
+        store
+            .remove_contact(&uid("alice"), &phone("79001112233"))
+            .unwrap()
+    );
+    assert!(
+        !store
+            .remove_contact(&uid("alice"), &phone("79001112233"))
+            .unwrap()
+    );
+    assert!(store.contacts(&uid("alice")).unwrap().is_empty());
+
+    assert!(matches!(
+        store.add_contact(&uid("nobody-here"), &phone("79001112233")),
+        Err(StoreError::NoSuchUser { .. })
+    ));
+}
+
+/// Главное правило: видимость взаимная. Односторонний контакт не даёт ничего.
+#[test]
+fn the_directory_holds_only_mutual_contacts() {
+    let store = acquainted();
+    let (alice, bob, root) = (uid("alice"), uid("bob"), uid("root"));
+
+    assert_eq!(
+        store.mutual(&alice).unwrap(),
+        vec![(bob.clone(), phone("7900222"))]
+    );
+    assert!(store.sees(&alice, &bob).unwrap());
+    assert!(store.sees(&bob, &alice).unwrap());
+
+    // root добавил обоих, но его номера нет ни у кого — и его не видит никто.
+    store.set_phone(&root, Some(&phone("7900333"))).unwrap();
+    store.add_contact(&root, &phone("7900111")).unwrap();
+    store.add_contact(&root, &phone("7900222")).unwrap();
+    assert!(
+        store.mutual(&root).unwrap().is_empty(),
+        "связь односторонняя"
+    );
+    assert!(!store.sees(&root, &alice).unwrap());
+    assert!(!store.sees(&alice, &root).unwrap());
+
+    // Как только alice отвечает взаимностью, оба видят друг друга.
+    store.add_contact(&alice, &phone("7900333")).unwrap();
+    assert!(store.sees(&root, &alice).unwrap());
+    assert!(store.sees(&alice, &root).unwrap());
+}
+
+#[test]
+fn without_a_number_of_your_own_you_see_nobody_and_nobody_sees_you() {
+    let store = acquainted();
+    store.set_phone(&uid("alice"), None).unwrap();
+
+    assert!(store.mutual(&uid("alice")).unwrap().is_empty());
+    assert!(store.mutual(&uid("bob")).unwrap().is_empty());
+    assert!(!store.sees(&uid("alice"), &uid("bob")).unwrap());
+    assert!(!store.sees(&uid("bob"), &uid("alice")).unwrap());
+}
+
+#[test]
+fn a_blocked_user_drops_out_of_the_directory() {
+    let store = acquainted();
+    store.set_disabled(&uid("bob"), true).unwrap();
+
+    assert!(store.mutual(&uid("alice")).unwrap().is_empty());
+    assert!(!store.sees(&uid("alice"), &uid("bob")).unwrap());
+}
+
+#[test]
+fn deleting_a_user_takes_the_contact_list_with_it() {
+    let store = acquainted();
+    store.remove(&uid("alice")).unwrap();
+
+    assert!(store.contacts(&uid("alice")).unwrap().is_empty());
+    // Номер удалённого остаётся в чужой книжке: это просто номер.
+    assert_eq!(store.contacts(&uid("bob")).unwrap(), vec![phone("7900111")]);
+}
+
+#[test]
+fn a_contact_list_has_a_ceiling() {
+    let store = seeded();
+    for n in 0..MAX_CONTACTS {
+        store
+            .add_contact(&uid("alice"), &phone(&format!("7900{n:07}")))
+            .unwrap();
+    }
+    assert!(matches!(
+        store.add_contact(&uid("alice"), &phone("79009999999")),
+        Err(StoreError::TooManyContacts { .. })
+    ));
+}
+
+// --------------------------------------------------------------- push-токены
+
+#[test]
+fn a_push_token_is_bound_to_the_account() {
+    let store = seeded();
+    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
+
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+    store
+        .set_push_token(&uid("alice"), "device-b", Platform::Ios)
+        .unwrap();
+
+    assert!(store.has_push_tokens(&uid("alice")).unwrap());
+    let mut tokens = store.push_tokens(&uid("alice")).unwrap();
+    tokens.sort();
+    assert_eq!(tokens, vec!["device-a", "device-b"]);
+    assert!(store.push_tokens(&uid("root")).unwrap().is_empty());
+}
+
+#[test]
+fn registering_a_token_again_moves_it_instead_of_cloning_it() {
+    let store = seeded();
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+    // Тот же телефон, вошли под другой учёткой.
+    store
+        .set_push_token(&uid("root"), "device-a", Platform::Android)
+        .unwrap();
+
+    assert!(
+        store.push_tokens(&uid("alice")).unwrap().is_empty(),
+        "будильник не должен уходить прежнему владельцу телефона"
+    );
+    assert_eq!(store.push_tokens(&uid("root")).unwrap(), vec!["device-a"]);
+}
+
+#[test]
+fn only_the_owner_can_take_a_token_off() {
+    let store = seeded();
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+
+    assert!(
+        !store.delete_push_token(&uid("root"), "device-a").unwrap(),
+        "чужой токен по одному его знанию не снимается"
+    );
+    assert!(store.has_push_tokens(&uid("alice")).unwrap());
+
+    assert!(store.delete_push_token(&uid("alice"), "device-a").unwrap());
+    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
+    // Повторное снятие — не ошибка: ручка идемпотентна.
+    assert!(!store.delete_push_token(&uid("alice"), "device-a").unwrap());
+}
+
+#[test]
+fn an_unregistered_token_is_forgotten_without_asking_whose_it_is() {
+    let store = seeded();
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+
+    assert!(store.forget_push_token("device-a").unwrap());
+    assert!(!store.forget_push_token("device-a").unwrap());
+    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
+}
+
+#[test]
+fn the_oldest_devices_fall_off_the_list() {
+    let store = seeded();
+    for n in 0..MAX_PUSH_TOKENS + 3 {
+        store
+            .set_push_token(&uid("alice"), &format!("device-{n:02}"), Platform::Android)
+            .unwrap();
+    }
+
+    let tokens = store.push_tokens(&uid("alice")).unwrap();
+    assert_eq!(tokens.len(), MAX_PUSH_TOKENS);
+    // Вытесняются самые давние: первые три регистрации.
+    assert!(!tokens.contains(&"device-00".to_string()));
+    assert!(tokens.contains(&"device-12".to_string()));
+}
+
+#[test]
+fn a_token_cannot_outlive_its_account() {
+    let store = seeded();
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+    store.remove(&uid("alice")).unwrap();
+
+    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
+    assert!(!store.forget_push_token("device-a").unwrap());
+}
+
+#[test]
+fn a_token_of_a_missing_user_is_refused() {
+    let store = seeded();
+    assert!(matches!(
+        store.set_push_token(&uid("nobody"), "device-a", Platform::Android),
+        Err(StoreError::NoSuchUser { .. })
+    ));
+}
+
+// ---------------------------------------------------------------- приглашения
+
+#[test]
+fn invite_is_stored_only_as_a_hash() {
+    let path = temp_path("invite-hash");
+    let token = {
+        let store = Store::open(&path).unwrap();
+        store.add(uid("root"), PASSWORD, Role::Admin).unwrap();
+        store.create_invite(&uid("root"), Role::User, 3600).unwrap()
+    };
+
+    // Ищем токен во всех файлах базы, включая журнал WAL.
+    for suffix in ["", "-wal"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        if let Ok(raw) = std::fs::read(PathBuf::from(name)) {
+            assert!(
+                !String::from_utf8_lossy(&raw).contains(&token),
+                "сам токен на диск попадать не должен ({suffix})"
+            );
+        }
+    }
+    // 32 байта в base64url без выравнивания — как и остальные наши секреты.
+    assert_eq!(token.len(), 43);
+
+    cleanup(&path);
+}
+
+#[test]
+fn redeeming_creates_the_user_and_burns_the_invite() {
+    let store = seeded();
+    let token = store.create_invite(&uid("root"), Role::User, 3600).unwrap();
+
+    let created_with = store
+        .redeem_invite(&token, uid("ivanov"), "new-password-1")
+        .unwrap();
+    assert_eq!(created_with, fresh(Role::User));
+
+    let created = store.get(&uid("ivanov")).unwrap().expect("заведён");
+    assert!(verify_password(&created.password_hash, "new-password-1"));
+    assert_eq!(created.role, Role::User);
+    assert!(!created.disabled);
+
+    let (_, invite) = store.invites().unwrap().pop().unwrap();
+    assert_eq!(invite.state(now_unix()), InviteState::Used);
+    assert_eq!(invite.used_by.as_deref(), Some("ivanov"));
+    assert_eq!(invite.created_by, "root");
+
+    // Второй раз — только отказ, и второго пользователя не появляется.
+    assert!(matches!(
+        store.redeem_invite(&token, uid("petrov"), "new-password-1"),
+        Err(StoreError::InviteUsed)
+    ));
+    assert!(store.get(&uid("petrov")).unwrap().is_none());
+}
+
+#[test]
+fn invite_role_is_inherited_by_the_new_user() {
+    let store = seeded();
+    // Место для инвайта с ролью admin: единственный админ уступает роль.
+    store.set_role(&uid("root"), Role::User).unwrap();
+    let token = store
+        .create_invite(&uid("root"), Role::Admin, 3600)
+        .unwrap();
+    let credentials = store
+        .redeem_invite(&token, uid("newadmin"), "new-password-1")
+        .unwrap();
+    assert_eq!(credentials.role, Role::Admin);
+    assert_eq!(
+        store.get(&uid("newadmin")).unwrap().unwrap().role,
+        Role::Admin
+    );
+}
+
+#[test]
+fn expired_and_revoked_invites_are_refused() {
+    let store = seeded();
+
+    // TTL 0 — приглашение истекло в момент выпуска.
+    let expired = store.create_invite(&uid("root"), Role::User, 0).unwrap();
+    assert!(matches!(
+        store.redeem_invite(&expired, uid("ivanov"), "new-password-1"),
+        Err(StoreError::InviteExpired)
+    ));
+
+    let live = store.create_invite(&uid("root"), Role::User, 3600).unwrap();
+    let id = store.revoke_invite(short_id(&invite_id(&live))).unwrap();
+    assert_eq!(id, invite_id(&live));
+    assert!(matches!(
+        store.redeem_invite(&live, uid("ivanov"), "new-password-1"),
+        Err(StoreError::InviteRevoked)
+    ));
+
+    assert!(
+        store.get(&uid("ivanov")).unwrap().is_none(),
+        "никто не заведён"
+    );
+}
+
+#[test]
+fn unknown_invite_is_refused_without_touching_the_store() {
+    let store = seeded();
+    assert!(matches!(
+        store.redeem_invite("не выпускалось", uid("ivanov"), "new-password-1"),
+        Err(StoreError::NoSuchInvite { .. })
+    ));
+    assert_eq!(store.count().unwrap(), 2);
+}
+
+#[test]
+fn a_taken_login_leaves_the_invite_usable() {
+    let store = seeded();
+    let token = store.create_invite(&uid("root"), Role::User, 3600).unwrap();
+
+    assert!(matches!(
+        store.redeem_invite(&token, uid("alice"), "new-password-1"),
+        Err(StoreError::AlreadyExists { .. })
+    ));
+    // Занятый логин — ошибка пользователя, а не повод сжечь приглашение.
+    assert_eq!(
+        store.check_invite(&token).unwrap().state(now_unix()),
+        InviteState::Active
+    );
+
+    store
+        .redeem_invite(&token, uid("ivanov"), "new-password-1")
+        .unwrap();
+}
+
+#[test]
+fn a_weak_password_leaves_the_invite_usable() {
+    let store = seeded();
+    let token = store.create_invite(&uid("root"), Role::User, 3600).unwrap();
+
+    assert!(matches!(
+        store.redeem_invite(&token, uid("ivanov"), "short"),
+        Err(StoreError::WeakPassword { .. })
+    ));
+    assert!(store.get(&uid("ivanov")).unwrap().is_none());
+    assert!(store.check_invite(&token).is_ok());
+}
+
+#[test]
+fn revoking_by_an_ambiguous_prefix_is_refused() {
+    let store = seeded();
+    store.create_invite(&uid("root"), Role::User, 3600).unwrap();
+    store.create_invite(&uid("root"), Role::User, 3600).unwrap();
+
+    assert!(matches!(
+        store.revoke_invite(""),
+        Err(StoreError::AmbiguousInvite { .. })
+    ));
+    assert!(matches!(
+        store.revoke_invite("нет такого"),
+        Err(StoreError::NoSuchInvite { .. })
+    ));
+}
+
+#[test]
+fn checking_an_invite_does_not_burn_it() {
+    let store = seeded();
+    let token = store.create_invite(&uid("root"), Role::User, 3600).unwrap();
+
+    assert_eq!(store.check_invite(&token).unwrap().role, Role::User);
+    assert!(
+        store.check_invite(&token).is_ok(),
+        "проверка ничего не гасит"
+    );
+
+    store
+        .redeem_invite(&token, uid("ivanov"), "new-password-1")
+        .unwrap();
+    assert!(matches!(
+        store.check_invite(&token),
+        Err(StoreError::InviteUsed)
+    ));
+}
+
+#[test]
+fn stale_invites_are_swept_when_new_ones_are_issued() {
+    let store = seeded();
+    let ancient = now_unix() - INVITE_HISTORY_SECS - 3600;
+    {
+        let conn = store.lock();
+        conn.execute(
+            "INSERT INTO invites (id, role, created_at, expires_at, created_by)
+             VALUES ('dead', 'user', ?1, ?1, 'root')",
+            [ancient as i64],
+        )
+        .unwrap();
+    }
+    assert_eq!(store.invites().unwrap().len(), 1);
+
+    store.create_invite(&uid("root"), Role::User, 3600).unwrap();
+    let ids: Vec<String> = store
+        .invites()
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert!(!ids.contains(&"dead".to_owned()), "старьё должно убираться");
+    assert_eq!(ids.len(), 1);
+}
+
+// ------------------------------------------------------ общая база и перенос
+
+/// База версии 1 — та, в которой номеров ещё не было. Открыть её должно быть
+/// можно, ничего не потеряв: пользователи остаются, номер просто не задан.
+#[test]
+fn an_older_database_is_migrated_in_place() {
+    let path = temp_path("v1");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (
+                 user_id          TEXT    PRIMARY KEY,
+                 password_hash    TEXT    NOT NULL,
+                 role             TEXT    NOT NULL,
+                 created_at       INTEGER NOT NULL,
+                 disabled         INTEGER NOT NULL DEFAULT 0,
+                 password_version INTEGER NOT NULL DEFAULT 1
+             );
+             INSERT INTO users (user_id, password_hash, role, created_at)
+                  VALUES ('alice', '$argon2id$fake', 'user', 1700000000);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&path).unwrap();
+    let record = store
+        .get(&uid("alice"))
+        .unwrap()
+        .expect("пользователь на месте");
+    assert_eq!(record.phone, None);
+    assert_eq!(record.password_hash, "$argon2id$fake");
+
+    // И новая часть схемы работает.
+    store
+        .set_phone(&uid("alice"), Some(&phone("79001112233")))
+        .unwrap();
+    store
+        .add_contact(&uid("alice"), &phone("79004445566"))
+        .unwrap();
+    assert_eq!(store.contacts(&uid("alice")).unwrap().len(), 1);
+
+    // Повторное открытие уже мигрированной базы ничего не ломает.
+    drop(store);
+    let again = Store::open(&path).unwrap();
+    assert_eq!(
+        again.get(&uid("alice")).unwrap().unwrap().phone,
+        Some(phone("79001112233"))
+    );
+    cleanup(&path);
+}
+
+/// Старую базу с двумя админами новая версия не мигрирует молча: индекс на
+/// одного админа такую базу не примет, а тихо разжаловать кого-то из них — не
+/// наше дело решать.
+#[test]
+fn a_database_with_two_admins_refuses_to_migrate() {
+    let path = temp_path("two-admins");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (
+                 user_id          TEXT    PRIMARY KEY,
+                 password_hash    TEXT    NOT NULL,
+                 role             TEXT    NOT NULL,
+                 created_at       INTEGER NOT NULL,
+                 disabled         INTEGER NOT NULL DEFAULT 0,
+                 password_version INTEGER NOT NULL DEFAULT 1,
+                 phone            TEXT
+             );
+             INSERT INTO users (user_id, password_hash, role, created_at)
+                  VALUES ('root', '$argon2id$fake', 'admin', 1700000000);
+             INSERT INTO users (user_id, password_hash, role, created_at)
+                  VALUES ('root2', '$argon2id$fake', 'admin', 1700000001);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+
+    assert!(matches!(
+        Store::open(&path),
+        Err(StoreError::TooManyAdmins { count: 2, .. })
+    ));
+
+    cleanup(&path);
+}
+
+#[test]
+fn two_handles_see_each_others_writes() {
+    let path = temp_path("shared");
+    // Так выглядит пара «сервер и justcallctl»: два процесса, одна база.
+    let server = Store::open(&path).unwrap();
+    let ctl = Store::open(&path).unwrap();
+
+    ctl.add(uid("alice"), PASSWORD, Role::User).unwrap();
+    // Никаких перечитываний и кешей: сервер видит правку сразу.
+    assert_eq!(
+        server.verify(&uid("alice"), PASSWORD),
+        Verdict::Ok(fresh(Role::User))
+    );
+
+    ctl.add(uid("root"), PASSWORD, Role::Admin).unwrap();
+    let token = ctl.create_invite(&uid("root"), Role::User, 3600).unwrap();
+
+    // Регистрация через «сервер» видна «утилите».
+    server
+        .redeem_invite(&token, uid("ivanov"), "new-password-1")
+        .unwrap();
+    assert!(ctl.get(&uid("ivanov")).unwrap().is_some());
+    assert!(matches!(
+        ctl.check_invite(&token),
+        Err(StoreError::InviteUsed)
+    ));
+
+    cleanup(&path);
+}
+
+#[test]
+fn a_legacy_json_store_is_imported_once() {
+    let path = temp_path("legacy");
+    let json = path.with_extension("json");
+    let hash = hash_password(PASSWORD).unwrap();
+    std::fs::write(
+        &json,
+        format!(
+            r#"{{"version":2,
+                "users":{{
+                  "alice":{{"passwordHash":"{hash}","role":"user","createdAt":1700000000,
+                            "disabled":true,"passwordVersion":3}},
+                  "root":{{"passwordHash":"{hash}","role":"admin","createdAt":1700000001}}
+                }},
+                "invites":{{
+                  "abc123":{{"role":"admin","createdAt":1700000002,"expiresAt":4102444800,
+                             "createdBy":"root","revoked":false}}
+                }}}}"#
+        ),
+    )
+    .unwrap();
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.count().unwrap(), 2);
+
+    let alice = store.get(&uid("alice")).unwrap().unwrap();
+    assert!(alice.disabled, "флаги переносятся");
+    assert_eq!(alice.password_version, 3, "версия пароля переносится");
+    assert_eq!(alice.created_at, 1_700_000_000);
+    assert!(
+        verify_password(&alice.password_hash, PASSWORD),
+        "хеш переносится как есть — пароли не сбрасываются"
+    );
+    assert_eq!(store.get(&uid("root")).unwrap().unwrap().role, Role::Admin);
+
+    let invites = store.invites().unwrap();
+    assert_eq!(invites.len(), 1);
+    assert_eq!(invites[0].0, "abc123");
+    assert_eq!(invites[0].1.role, Role::Admin);
+
+    // Файл переименован, чтобы не осталось второго источника правды.
+    assert!(!json.exists());
+    assert!(json.with_extension("json.imported").exists());
+
+    // Повторное открытие ничего не переносит заново.
+    drop(store);
+    let again = Store::open(&path).unwrap();
+    assert_eq!(again.count().unwrap(), 2);
+
+    cleanup(&path);
+    let _ = std::fs::remove_file(json.with_extension("json.imported"));
+}
+
+#[test]
+fn without_a_legacy_file_a_fresh_database_is_simply_empty() {
+    let path = temp_path("fresh");
+    let store = Store::open(&path).unwrap();
+    assert!(store.is_empty().unwrap());
+    assert!(store.invites().unwrap().is_empty());
+    cleanup(&path);
+}

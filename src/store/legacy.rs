@@ -1,0 +1,150 @@
+//! Перенос данных из `users.json` в базу.
+//!
+//! Нужен ровно один раз на установку: как только база создана, файл больше не
+//! читается. Переименовываем его после переноса, чтобы не осталось второго
+//! источника правды, но и не удаляем — пусть лежит рядом как резервная копия.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use super::{Role, Store};
+use crate::auth::UserId;
+use crate::errors::StoreError;
+
+/// Формат файла версий 1 и 2. Читаем обе: между ними отличались только
+/// приглашения и версия пароля, а они опциональны.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FileFormat {
+    #[serde(default)]
+    users: BTreeMap<String, LegacyUser>,
+    #[serde(default)]
+    invites: BTreeMap<String, LegacyInvite>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyUser {
+    password_hash: String,
+    role: Role,
+    created_at: u64,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    password_version: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyInvite {
+    role: Role,
+    created_at: u64,
+    expires_at: u64,
+    created_by: String,
+    #[serde(default)]
+    used_at: Option<u64>,
+    #[serde(default)]
+    used_by: Option<String>,
+    #[serde(default)]
+    revoked: bool,
+}
+
+/// Ищет `users.json` рядом с базой и переносит его содержимое.
+pub fn import_if_present(store: &Store) -> Result<(), StoreError> {
+    let Some(path) = legacy_path(store.path()) else {
+        return Ok(());
+    };
+    if !path.exists() {
+        return Ok(());
+    }
+
+    let raw = std::fs::read_to_string(&path).map_err(|source| StoreError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let file: FileFormat = serde_json::from_str(&raw).map_err(|source| StoreError::Parse {
+        path: path.display().to_string(),
+        source,
+    })?;
+
+    let (users, invites) = write(store, &file)?;
+    let backup = path.with_extension("json.imported");
+    if let Err(err) = std::fs::rename(&path, &backup) {
+        // Данные уже в базе; не переименовали — не беда, но сказать надо.
+        tracing::warn!(path = %path.display(), %err,
+            "imported the legacy store but could not rename the file");
+    }
+    tracing::info!(
+        from = %path.display(), backup = %backup.display(),
+        users, invites,
+        "imported the legacy JSON store into the database"
+    );
+    Ok(())
+}
+
+/// Пишет одной транзакцией: половина перенесённых пользователей хуже, чем
+/// ни одного.
+fn write(store: &Store, file: &FileFormat) -> Result<(usize, usize), StoreError> {
+    let mut conn = store.conn.lock().expect("store connection mutex");
+    let tx = conn.transaction().map_err(|e| store.db(e))?;
+
+    let mut users = 0;
+    for (login, record) in &file.users {
+        // Логин, не проходящий проверку, до сих пор не мог попасть в файл;
+        // если попал — пропускаем его громко, а не роняем весь перенос.
+        let Ok(user) = UserId::new(login.clone()) else {
+            tracing::error!(user = %login, "skipping an invalid login while importing");
+            continue;
+        };
+        tx.execute(
+            "INSERT OR REPLACE INTO users
+                (user_id, password_hash, role, created_at, disabled, password_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                user.as_str(),
+                record.password_hash,
+                record.role.as_str(),
+                record.created_at as i64,
+                record.disabled as i64,
+                record.password_version.max(1) as i64,
+            ],
+        )
+        .map_err(|e| store.db(e))?;
+        users += 1;
+    }
+
+    let mut invites = 0;
+    for (id, invite) in &file.invites {
+        tx.execute(
+            "INSERT OR REPLACE INTO invites
+                (id, role, created_at, expires_at, created_by, used_at, used_by, revoked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                id,
+                invite.role.as_str(),
+                invite.created_at as i64,
+                invite.expires_at as i64,
+                invite.created_by,
+                invite.used_at.map(|v| v as i64),
+                invite.used_by,
+                invite.revoked as i64,
+            ],
+        )
+        .map_err(|e| store.db(e))?;
+        invites += 1;
+    }
+
+    tx.commit().map_err(|e| store.db(e))?;
+    Ok((users, invites))
+}
+
+/// `…/users.db` → `…/users.json`. Путь берётся из самой базы, чтобы перенос
+/// работал и когда каталог не рабочий.
+fn legacy_path(db: &Path) -> Option<PathBuf> {
+    if db.as_os_str() == ":memory:" {
+        return None;
+    }
+    Some(db.with_extension("json"))
+}

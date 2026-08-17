@@ -1,0 +1,8 @@
+/target
+/.env
+/users.db
+/users.db-wal
+/users.db-shm
+/users.json
+/users.json.imported
+/.claude
