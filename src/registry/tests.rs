@@ -22,13 +22,6 @@ impl Directory for SeesEveryone {
     fn sees(&self, _from: &UserId, _to: &UserId) -> bool {
         true
     }
-
-    /// Nobody registered a push token — i.e. everybody is on a permanent
-    /// connection. That is the old, pre-FCM world, and most §7.4 scenarios test
-    /// exactly that.
-    fn wakeable(&self, _user: &UserId) -> bool {
-        false
-    }
 }
 
 /// A directory where nobody is visible: this is how the `invite` refusal is tested.
@@ -37,23 +30,6 @@ struct SeesNobody;
 impl Directory for SeesNobody {
     fn sees(&self, _from: &UserId, _to: &UserId) -> bool {
         false
-    }
-
-    fn wakeable(&self, _user: &UserId) -> bool {
-        false
-    }
-}
-
-/// Everybody is visible and everybody can be woken by push (§14).
-struct WakesEveryone;
-
-impl Directory for WakesEveryone {
-    fn sees(&self, _from: &UserId, _to: &UserId) -> bool {
-        true
-    }
-
-    fn wakeable(&self, _user: &UserId) -> bool {
-        true
     }
 }
 
@@ -81,21 +57,13 @@ impl H {
 
     /// Returns what will go into `ready.activeCall` (§10): [`Registry`] assembles
     /// `ready` itself, here its contents are checked.
-    ///
-    /// The held invitation goes to the woken subscriber right after — exactly as
-    /// in `Registry::connect`, but without the effects.
     fn connect(&mut self, user: &str) -> Option<ActiveCall> {
-        self.connect_with_effects(user).0
-    }
-
-    fn connect_with_effects(&mut self, user: &str) -> (Option<ActiveCall>, Effects) {
         let user = uid(user);
         let conn_id = ConnId::new_v4();
         let (tx, rx) = unbounded_channel();
         let active = self.inner.connect(&user, conn_id, tx);
         self.conns.insert(user.clone(), (conn_id, rx));
-        let fx = self.inner.deliver_waking(&user);
-        (active, fx)
+        active
     }
 
     fn conn_id(&self, user: &str) -> ConnId {
@@ -105,14 +73,11 @@ impl H {
     fn send(&mut self, user: &str, msg: ClientMsg) -> Effects {
         let user = uid(user);
         let conn_id = self.conns[&user].0;
-        let lookup = match &msg {
-            ClientMsg::Invite { to, .. } => Lookup {
-                sees: self.directory.sees(&user, to),
-                wakeable: self.directory.sees(&user, to) && self.directory.wakeable(to),
-            },
-            _ => Lookup::default(),
+        let sees = match &msg {
+            ClientMsg::Invite { to, .. } => self.directory.sees(&user, to),
+            _ => false,
         };
-        self.inner.handle(&user, conn_id, msg, lookup)
+        self.inner.handle(&user, conn_id, msg, sees)
     }
 
     /// Every message queued up for a user.
@@ -204,11 +169,7 @@ fn ready_pair() -> (H, CallId) {
 #[test]
 fn ready_is_the_first_message() {
     let cfg = cfg();
-    let reg = Registry::new(
-        Arc::clone(&cfg),
-        Arc::new(crate::push::NoopPush),
-        Arc::new(SeesEveryone),
-    );
+    let reg = Registry::new(Arc::clone(&cfg), Arc::new(SeesEveryone));
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -503,11 +464,9 @@ fn hangup_is_idempotent_and_silent() {
 
 // --- §9.2 / §9.3 / §9.4 / §9.5
 
-/// The fallback (§14): the subscriber registered no push token, i.e. chose the
-/// permanent connection mode. Everything is exactly as before FCM — refusal at
-/// once, no call is created, nobody to wake.
+/// §9.2: the callee holds no connection — refusal at once, no call is created.
 #[test]
-fn invite_to_an_offline_user_without_push_tokens() {
+fn invite_to_an_offline_user_is_refused() {
     let mut h = H::new();
     h.connect("alice");
     h.drain("alice");
@@ -525,12 +484,11 @@ fn invite_to_an_offline_user_without_push_tokens() {
     assert_eq!(err_code(&h.next("alice")), ErrorCode::UserOffline);
     assert_eq!(h.inner.stats().calls, 0, "no call is created");
     assert!(h.is_idle("alice"), "the caller stays Idle");
-    assert!(fx.pushes.is_empty(), "nothing to wake with");
     assert!(fx.timers.is_empty());
 }
 
 /// Whoever is not visible in the directory might as well not exist: no `busy`,
-/// no push, no sign at all that the account exists.
+/// no sign at all that the account exists.
 #[test]
 fn invite_to_someone_outside_the_directory_looks_like_offline() {
     let mut h = H::with_directory(Arc::new(SeesNobody));
@@ -553,10 +511,7 @@ fn invite_to_someone_outside_the_directory_looks_like_offline() {
     assert_eq!(h.inner.stats().calls, 0, "no call is created");
     assert!(h.is_idle("alice"));
     assert!(h.drain("bob").is_empty(), "the callee learns nothing");
-    assert!(
-        fx.pushes.is_empty(),
-        "and no wake-up either: it would betray that the account exists"
-    );
+    assert!(fx.timers.is_empty());
 }
 
 #[test]
@@ -727,181 +682,6 @@ fn callee_hangup_before_answer_is_a_plain_hangup() {
     assert_eq!(ended_reason(&h.next("alice")), Reason::Hangup);
 }
 
-// --- §14 the push wake-up
-
-/// Alice calls an offline Bob who can be woken. Returns the environment, the
-/// callId and the effects of that `invite`.
-fn waking_call() -> (H, CallId, Effects) {
-    let mut h = H::with_directory(Arc::new(WakesEveryone));
-    h.connect("alice");
-    h.drain("alice");
-
-    let call_id = CallId::new_v4();
-    let fx = h.send(
-        "alice",
-        ClientMsg::Invite {
-            call_id,
-            to: uid("bob"),
-            sdp: "v=0 offer".into(),
-        },
-    );
-    (h, call_id, fx)
-}
-
-#[test]
-fn an_offline_callee_with_a_push_token_is_woken_instead_of_refused() {
-    let (mut h, call_id, fx) = waking_call();
-
-    assert_eq!(h.status(call_id), Some(CallStatus::Waking));
-    assert_eq!(
-        fx.pushes,
-        vec![PushWake {
-            user: uid("bob"),
-            call_id,
-            from: uid("alice"),
-        }]
-    );
-    // The caller hears ringing: no error, no message of any kind reaches them.
-    h.silent("alice");
-    assert!(!h.is_idle("alice"));
-    assert!(
-        !h.is_idle("bob"),
-        "the woken user is already busy with this call"
-    );
-
-    // The timer is for waiting on the wake-up, not for the whole ringing budget.
-    let Timer::Call {
-        generation, delay, ..
-    } = &fx.timers[0]
-    else {
-        panic!("expected a call timer");
-    };
-    assert_eq!(*generation, 0);
-    assert_eq!(*delay, Duration::from_secs(20));
-}
-
-#[test]
-fn the_woken_callee_gets_the_invite_on_connect() {
-    let (mut h, call_id, _) = waking_call();
-
-    let (active, fx) = h.connect_with_effects("bob");
-    assert!(
-        active.is_none(),
-        "for the woken user this is an ordinary incoming call, not a context restore"
-    );
-    match h.next("bob") {
-        ServerMsg::Incoming {
-            call_id: id,
-            from,
-            sdp,
-        } => {
-            assert_eq!(id, call_id);
-            assert_eq!(from, uid("alice"));
-            assert_eq!(sdp, "v=0 offer", "the caller's offer arrived as is");
-        }
-        other => panic!("expected incoming, got {other:?}"),
-    }
-    assert_eq!(h.status(call_id), Some(CallStatus::Inviting));
-
-    // The ringing budget starts over — from the moment the subscriber saw the call.
-    let Timer::Call {
-        generation, delay, ..
-    } = &fx.timers[0]
-    else {
-        panic!("expected a call timer");
-    };
-    assert_eq!(*generation, 1, "the wake timer is invalidated");
-    assert_eq!(*delay, Duration::from_secs(60));
-}
-
-#[test]
-fn a_woken_call_goes_through_as_usual() {
-    let (mut h, call_id, _) = waking_call();
-    h.connect_with_effects("bob");
-    h.drain("bob");
-
-    h.send("bob", ClientMsg::Ringing { call_id });
-    assert!(matches!(h.next("alice"), ServerMsg::Ringing { .. }));
-    h.send(
-        "bob",
-        ClientMsg::Accept {
-            call_id,
-            sdp: "v=0 answer".into(),
-        },
-    );
-    assert!(matches!(h.next("alice"), ServerMsg::Accepted { .. }));
-    h.send("alice", ClientMsg::Connected { call_id });
-    assert_eq!(h.status(call_id), Some(CallStatus::Active));
-}
-
-#[test]
-fn a_callee_who_never_wakes_up_is_unreachable() {
-    let (mut h, call_id, _) = waking_call();
-
-    h.inner.expire_call(call_id, 0);
-
-    assert_eq!(ended_reason(&h.next("alice")), Reason::Unreachable);
-    assert_eq!(h.inner.stats().calls, 0);
-    assert!(h.is_idle("alice"));
-    // An offline subscriber must not stay in the registry marked busy (§16).
-    assert!(!h.inner.users.contains_key(&uid("bob")));
-}
-
-/// While the phone is waking up the caller may change their mind. That is a
-/// cancel, not the end of a conversation — and the woken user must see no call.
-#[test]
-fn the_caller_can_hang_up_while_the_callee_is_still_waking() {
-    let (mut h, call_id, _) = waking_call();
-
-    h.send(
-        "alice",
-        ClientMsg::Hangup {
-            call_id,
-            reason: None,
-        },
-    );
-    assert_eq!(ended_reason(&h.next("alice")), Reason::Cancelled);
-    assert_eq!(h.inner.stats().calls, 0);
-
-    let (active, fx) = h.connect_with_effects("bob");
-    assert!(active.is_none());
-    h.silent("bob");
-    assert!(fx.timers.is_empty());
-}
-
-/// A subscriber already talking who simply went offline must not be woken: a
-/// second call would disrupt the first. The answer is the old `user_offline`.
-#[test]
-fn a_busy_offline_callee_is_not_woken() {
-    let mut h = H::with_directory(Arc::new(WakesEveryone));
-    h.connect("alice");
-    h.connect("bob");
-    let first = invite(&mut h);
-    h.drain("alice");
-    h.drain("bob");
-
-    // Bob drops the connection mid-call: he is offline but still busy.
-    let conn_id = h.conn_id("bob");
-    h.inner.disconnect(&uid("bob"), conn_id);
-
-    h.connect("carol");
-    h.drain("carol");
-    let second = CallId::new_v4();
-    let fx = h.send(
-        "carol",
-        ClientMsg::Invite {
-            call_id: second,
-            to: uid("bob"),
-            sdp: "v=0".into(),
-        },
-    );
-
-    assert_eq!(err_code(&h.next("carol")), ErrorCode::UserOffline);
-    assert!(fx.pushes.is_empty(), "the first call must not be disrupted");
-    assert_eq!(h.status(first), Some(CallStatus::Inviting), "alive");
-    assert!(h.status(second).is_none());
-}
-
 // --- §11 timers
 
 #[test]
@@ -1032,12 +812,9 @@ fn stale_connection_messages_are_dropped() {
     h.connect("bob"); // displaced
     h.drain("alice");
 
-    let fx = h.inner.handle(
-        &uid("bob"),
-        stale,
-        ClientMsg::Ringing { call_id },
-        Lookup::default(),
-    );
+    let fx = h
+        .inner
+        .handle(&uid("bob"), stale, ClientMsg::Ringing { call_id }, false);
     assert_eq!(fx, Effects::default());
     h.silent("alice");
     assert_eq!(h.status(call_id), Some(CallStatus::Inviting));

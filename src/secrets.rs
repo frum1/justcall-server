@@ -1,13 +1,16 @@
 //! Secrets nobody set: generating them on the first start.
 //!
-//! Demanding a made-up `JWT_SECRET` just to get the server up is a bad trade:
-//! in practice it ends in a copy-paste from the example, i.e. a key everybody
+//! Demanding made-up secrets just to get the server up is a bad trade: in
+//! practice it ends in a copy-paste from the example, i.e. a key everybody
 //! knows. So a missing secret generates itself.
 //!
-//! The secret is then **appended to the env file** rather than kept in memory.
-//! Otherwise every restart would change the signing key and invalidate every
-//! issued token, and there would be nowhere to read a generated `TURN_SECRET`
-//! from in order to hand it to coturn.
+//! `TURN_SECRET` is then **appended to the env file**: coturn has to be handed
+//! the very same value, and `.env` is where it reads it from.
+//!
+//! The signing key does not come this way — see [`crate::config::Config::from_env`].
+//! An env file the server writes for itself is not durable: under docker it
+//! lands inside the container and is gone the next time the stack is brought
+//! up, taking everybody's session with it. The key lives in the database.
 //!
 //! A docker install never gets that far: `install.sh` generates the secrets
 //! before the first start — coturn reads them from the same `.env`.
@@ -37,7 +40,9 @@ pub fn generate() -> String {
 /// Reports the generated secrets and tries to save them.
 ///
 /// A failed save is no reason not to start: the server works, the secret just
-/// lives until the next restart. That is said out loud.
+/// lives until the next restart. That is said out loud — with `TURN_SECRET`
+/// gone from `.env` coturn is handed a different one and the relay stops
+/// relaying, while sign-ins carry on regardless.
 pub fn announce_and_persist(env_file: Option<&Path>, generated: &[(&'static str, String)]) {
     for (key, _) in generated {
         match *key {
@@ -48,7 +53,6 @@ pub fn announce_and_persist(env_file: Option<&Path>, generated: &[(&'static str,
                  turnserver.conf. While the two differ, coturn rejects the \
                  credentials and media has no fallback path"
             ),
-            "JWT_SECRET" => tracing::warn!("JWT_SECRET was not set and has been generated"),
             other => tracing::warn!(key = other, "secret was not set and has been generated"),
         }
     }
@@ -57,8 +61,8 @@ pub fn announce_and_persist(env_file: Option<&Path>, generated: &[(&'static str,
         // dotenvy found no file and did not say where to look for one.
         tracing::error!(
             "nowhere to save the generated secrets: no env file was found. Set \
-             them through the environment, otherwise every issued token becomes \
-             invalid after a restart"
+             them through the environment, otherwise coturn is given a different \
+             secret after every restart and the relay refuses the credentials"
         );
         return;
     };
@@ -71,8 +75,8 @@ pub fn announce_and_persist(env_file: Option<&Path>, generated: &[(&'static str,
         ),
         Err(err) => tracing::error!(
             path = %path.display(), %err,
-            "could not save the generated secrets: after a restart the signing \
-             key changes and every issued token becomes invalid"
+            "could not save the generated secrets: after a restart they change \
+             again, and coturn keeps being handed a secret that does not match"
         ),
     }
 }

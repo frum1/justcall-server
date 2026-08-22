@@ -5,8 +5,8 @@
 //!
 //! Everything inside [`Inner`] is synchronous: `UnboundedSender::send` does not
 //! block, so the mutex is never held across an `.await` (§12.2). Side effects
-//! that do need `.await` (timers, pushes) are returned to the caller as
-//! [`Effects`] and run once the lock is released.
+//! that do need `.await` (timers) are returned to the caller as [`Effects`] and
+//! run once the lock is released.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -24,7 +24,6 @@ use crate::proto::{
     ActiveCall, CallId, CallStatus, ClientMsg, ClosedReason, ConnId, ErrorCode, IceCandidate,
     Reason, Role, ServerMsg,
 };
-use crate::push::PushSender;
 use crate::store::Store;
 use crate::turn;
 
@@ -35,11 +34,6 @@ use crate::turn;
 /// depend on SQLite, and the §7.4 tests on a database on disk.
 pub trait Directory: Send + Sync {
     fn sees(&self, from: &UserId, to: &UserId) -> bool;
-
-    /// §14: does the subscriber have registered push tokens, i.e. can they be
-    /// woken. Asked on an `invite` to an offline subscriber — this is the fork
-    /// between a push and the old `user_offline`.
-    fn wakeable(&self, user: &UserId) -> bool;
 }
 
 impl Directory for Store {
@@ -54,27 +48,6 @@ impl Directory for Store {
             }
         }
     }
-
-    /// A database failure means "nothing to wake with": the caller gets the
-    /// familiar `user_offline` instead of ringing into the void.
-    fn wakeable(&self, user: &UserId) -> bool {
-        match Store::has_push_tokens(self, user) {
-            Ok(any) => any,
-            Err(err) => {
-                tracing::error!(%user, %err, "cannot check push tokens");
-                false
-            }
-        }
-    }
-}
-
-/// What the directory said about an `invite` before the mutex was taken.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Lookup {
-    /// Whether the callee is visible to the caller (mutual contacts).
-    pub sees: bool,
-    /// Whether the callee can be woken by push when offline.
-    pub wakeable: bool,
 }
 
 // ----------------------------------------------------------------------- state
@@ -97,13 +70,6 @@ struct Call {
     /// Incremented on EVERY status change; see §11.
     generation: u64,
     created_at: Instant,
-    /// §14: the caller's offer, held for the duration of `Waking`. In an ordinary
-    /// call the SDP goes to the callee at once and never lingers here.
-    offer: Option<String>,
-    /// The start of the ringing budget (§11). Usually the same as `created_at`,
-    /// but for a push-woken subscriber it starts over — from the moment they
-    /// finally saw the incoming call, not from when the waking began.
-    ring_from: Instant,
     /// The moment of the transition to `Active`. Tells "how long the conversation
     /// has run" from "how long since ringing started" — needed by the admin API only.
     answered_at: Option<Instant>,
@@ -179,17 +145,9 @@ pub enum Timer {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PushWake {
-    pub user: UserId,
-    pub call_id: CallId,
-    pub from: UserId,
-}
-
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Effects {
     pub timers: Vec<Timer>,
-    pub pushes: Vec<PushWake>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -343,15 +301,6 @@ impl Inner {
         match state {
             UserState::Idle => None,
             UserState::Busy(call_id) => match self.calls.get(&call_id) {
-                // A push-woken user is not awaiting "context restoration" but an
-                // ordinary incoming call: `deliver_waking` hands it over right
-                // after `ready`, and duplicating it in `activeCall` is pointless.
-                Some(call)
-                    if call.status == CallStatus::Waking
-                        && call.role_of(user) == Some(Role::Callee) =>
-                {
-                    None
-                }
                 Some(call) => Some(ActiveCall {
                     call_id,
                     peer: call.peer_of(user)?.clone(),
@@ -366,56 +315,6 @@ impl Inner {
                 }
             },
         }
-    }
-
-    /// §14: hand the held invitation to a subscriber the push has woken.
-    ///
-    /// A separate step after [`Inner::connect`] rather than inside it: `ready`
-    /// has to be the first message after the upgrade (§6.2), and it goes straight
-    /// into the connection channel, bypassing the registry.
-    pub fn deliver_waking(&mut self, user: &UserId) -> Effects {
-        let mut fx = Effects::default();
-
-        let Some(UserState::Busy(call_id)) = self.users.get(user).map(|e| e.state) else {
-            return fx;
-        };
-        // The call may not have survived until the connection: while the phone
-        // woke up, the wake timer expired or the caller changed their mind.
-        let Some(call) = self.calls.get_mut(&call_id) else {
-            return fx;
-        };
-        if call.status != CallStatus::Waking || call.role_of(user) != Some(Role::Callee) {
-            return fx;
-        }
-
-        let caller = call.caller.clone();
-        let Some(sdp) = call.offer.take() else {
-            // This does not happen: `Waking` is only ever created with an offer.
-            tracing::error!(%call_id, "a waking call without an offer");
-            self.end_call(call_id, Reason::ServerError);
-            return fx;
-        };
-
-        // The ringing budget starts over: the callee's phone starts ringing only
-        // now.
-        call.ring_from = Instant::now();
-        let generation = self.advance(call_id, CallStatus::Inviting);
-        tracing::info!(%call_id, callee = %user, "the woken callee is connected, delivering the invite");
-        self.send(
-            user,
-            ServerMsg::Incoming {
-                call_id,
-                from: caller,
-                sdp,
-            },
-        );
-
-        fx.timers.push(Timer::Call {
-            call_id,
-            generation,
-            delay: self.cfg.ring_timeout,
-        });
-        fx
     }
 
     /// §10: the user is marked offline but is not removed from the call.
@@ -465,7 +364,7 @@ impl Inner {
 
     // --- dispatcher
 
-    /// `lookup` is the directory's answer for `invite`; for other messages it
+    /// `sees` is the directory's answer for `invite`; for other messages it
     /// means nothing. [`Registry::handle`] is what asks the directory — before
     /// taking the mutex, because a SQLite query stands behind the answer.
     pub fn handle(
@@ -473,7 +372,7 @@ impl Inner {
         user: &UserId,
         conn_id: ConnId,
         msg: ClientMsg,
-        lookup: Lookup,
+        sees: bool,
     ) -> Effects {
         // Messages from a displaced connection are ignored entirely.
         let current = self
@@ -503,7 +402,7 @@ impl Inner {
         }
 
         match msg {
-            ClientMsg::Invite { call_id, to, sdp } => self.invite(user, call_id, to, sdp, lookup),
+            ClientMsg::Invite { call_id, to, sdp } => self.invite(user, call_id, to, sdp, sees),
             ClientMsg::Ringing { call_id } => self.ringing(user, call_id),
             ClientMsg::Accept { call_id, sdp } => self.accept(user, call_id, sdp),
             ClientMsg::Reject { call_id, reason } => self.reject(user, call_id, reason),
@@ -521,7 +420,7 @@ impl Inner {
         call_id: CallId,
         to: UserId,
         sdp: String,
-        lookup: Lookup,
+        sees: bool,
     ) -> Effects {
         let mut fx = Effects::default();
 
@@ -569,8 +468,8 @@ impl Inner {
 
         // The directory check comes before anything that could betray the
         // subscriber's existence: an invisible one is indistinguishable from a
-        // non-existent one, and neither `busy` nor a push wake-up reaches them.
-        if !lookup.sees {
+        // non-existent one, and not even `busy` reaches them.
+        if !sees {
             tracing::debug!(%from, %to, "invite to someone outside the directory");
             self.error(
                 from,
@@ -581,39 +480,17 @@ impl Inner {
             return fx;
         }
 
-        // §9.2 + §14: the callee is offline. Waking them by push is allowed only
-        // if they asked for it themselves, i.e. registered a push token.
-        // Otherwise everything is as before: `user_offline` at once, with no held
-        // call. That is the fallback for a client on a permanent connection.
+        // §9.2: the callee is offline. The client holds a permanent connection —
+        // there is no way to reach a phone that is not on the other end of one,
+        // so the answer is `user_offline` at once, with no call created.
         let callee = self.users.get(&to);
         if callee.is_none_or(|e| e.conn.is_none()) {
-            // A busy subscriber who went offline mid-conversation is still listed
-            // in the call: waking them for a second one only disrupts the first.
-            let busy = matches!(callee.map(|e| e.state), Some(UserState::Busy(_)));
-            if busy || !lookup.wakeable {
-                self.error(
-                    from,
-                    Some(call_id),
-                    ErrorCode::UserOffline,
-                    "callee is not connected",
-                );
-                return fx;
-            }
-
-            tracing::info!(%call_id, caller = %from, callee = %to, "waking the callee with a push");
-            self.open_call(call_id, from, &to, CallStatus::Waking, Some(sdp));
-            fx.pushes.push(PushWake {
-                user: to.clone(),
-                call_id,
-                from: from.clone(),
-            });
-            // Nothing goes to the caller at this point: to them it looks like an
-            // ordinary ring, just with a longer first few seconds.
-            fx.timers.push(Timer::Call {
-                call_id,
-                generation: 0,
-                delay: self.cfg.wake_timeout,
-            });
+            self.error(
+                from,
+                Some(call_id),
+                ErrorCode::UserOffline,
+                "callee is not connected",
+            );
             return fx;
         }
         // §9.3 / §9.4: busy — the first invite won, the second one gets busy.
@@ -627,7 +504,7 @@ impl Inner {
             return fx;
         }
 
-        self.open_call(call_id, from, &to, CallStatus::Inviting, None);
+        self.open_call(call_id, from, &to);
         tracing::info!(%call_id, caller = %from, callee = %to, "call created");
         self.send(
             &to,
@@ -647,17 +524,7 @@ impl Inner {
     }
 
     /// Creates the call and makes both sides busy.
-    ///
-    /// `offer` holds the SDP until the callee connects and is filled in only for
-    /// `Waking` (§14).
-    fn open_call(
-        &mut self,
-        call_id: CallId,
-        caller: &UserId,
-        callee: &UserId,
-        status: CallStatus,
-        offer: Option<String>,
-    ) {
+    fn open_call(&mut self, call_id: CallId, caller: &UserId, callee: &UserId) {
         let now = Instant::now();
         self.calls.insert(
             call_id,
@@ -665,20 +532,14 @@ impl Inner {
                 id: call_id,
                 caller: caller.clone(),
                 callee: callee.clone(),
-                status,
+                status: CallStatus::Inviting,
                 generation: 0,
                 created_at: now,
-                offer,
-                ring_from: now,
                 answered_at: None,
             },
         );
-        // The callee may have no record at all: the registry does not keep offline
-        // users. Without it `set_state` would stay silent, and a subscriber being
-        // woken right now would look free to a second caller.
-        self.users
-            .entry(callee.clone())
-            .or_insert_with(UserEntry::new);
+        // Both records exist by now: `invite` only gets this far for a callee
+        // holding a connection, and the caller is the one who sent the message.
         self.set_state(caller, UserState::Busy(call_id));
         self.set_state(callee, UserState::Busy(call_id));
     }
@@ -851,12 +712,9 @@ impl Inner {
         };
 
         // §9.5: the caller hung up before the answer — that is a cancel, not an end.
-        // Changing one's mind is allowed while the subscriber is still being woken (§14).
         let reason = if role == Role::Caller
-            && matches!(
-                call.status,
-                CallStatus::Waking | CallStatus::Inviting | CallStatus::Ringing
-            ) {
+            && matches!(call.status, CallStatus::Inviting | CallStatus::Ringing)
+        {
             Reason::Cancelled
         } else {
             Reason::Hangup
@@ -880,13 +738,6 @@ impl Inner {
             CallStatus::Connecting => {
                 // §9.7: the main signal that coturn is broken.
                 tracing::warn!(%call_id, "ICE did not converge within CONNECT_TIMEOUT_SECS");
-            }
-            // §14: the push went out but the phone never connected. For the caller
-            // that is "subscriber unreachable", not "did not pick up".
-            CallStatus::Waking => {
-                tracing::info!(%call_id, "push wake timed out");
-                self.end_call(call_id, Reason::Unreachable);
-                return;
             }
             _ => tracing::info!(%call_id, status = ?call.status, "ring timeout"),
         }
@@ -963,7 +814,7 @@ impl Inner {
             Some(call) => self
                 .cfg
                 .ring_timeout
-                .saturating_sub(call.ring_from.elapsed()),
+                .saturating_sub(call.created_at.elapsed()),
             None => Duration::ZERO,
         }
     }
@@ -1067,20 +918,14 @@ fn prune(window: &mut VecDeque<Instant>, now: Instant, span: Duration) {
 pub struct Registry {
     inner: Mutex<Inner>,
     cfg: Arc<Config>,
-    push: Arc<dyn PushSender>,
     directory: Arc<dyn Directory>,
 }
 
 impl Registry {
-    pub fn new(
-        cfg: Arc<Config>,
-        push: Arc<dyn PushSender>,
-        directory: Arc<dyn Directory>,
-    ) -> Arc<Self> {
+    pub fn new(cfg: Arc<Config>, directory: Arc<dyn Directory>) -> Arc<Self> {
         Arc::new(Registry {
             inner: Mutex::new(Inner::new(Arc::clone(&cfg))),
             cfg,
-            push,
             directory,
         })
     }
@@ -1099,10 +944,6 @@ impl Registry {
 
     /// Registers the connection and sends `ready` — the first message after the
     /// upgrade (§6.2).
-    ///
-    /// If the subscriber was woken by push, the held invitation follows (§14).
-    /// The order holds because `ready` is put into the channel directly while
-    /// `incoming` goes through the registry, both under the same mutex.
     pub async fn connect(
         self: &Arc<Self>,
         user: &UserId,
@@ -1110,17 +951,13 @@ impl Registry {
         tx: UnboundedSender<ServerMsg>,
     ) {
         let turn = turn::credentials(&self.cfg, user);
-        let fx = {
-            let mut inner = self.inner.lock().await;
-            let active_call = inner.connect(user, conn_id, tx.clone());
-            let _ = tx.send(ServerMsg::Ready {
-                user_id: user.clone(),
-                turn,
-                active_call,
-            });
-            inner.deliver_waking(user)
-        };
-        self.spawn_effects(fx);
+        let mut inner = self.inner.lock().await;
+        let active_call = inner.connect(user, conn_id, tx.clone());
+        let _ = tx.send(ServerMsg::Ready {
+            user_id: user.clone(),
+            turn,
+            active_call,
+        });
     }
 
     pub async fn disconnect(self: &Arc<Self>, user: &UserId, conn_id: ConnId) {
@@ -1137,14 +974,14 @@ impl Registry {
         // `Inner::invite`, a busy database (`justcallctl` is writing to it) would
         // stall not one `invite` but everything, the signalling of ongoing
         // conversations included. So the answer is fetched in advance, outside.
-        let lookup = match &msg {
-            ClientMsg::Invite { to, .. } => self.lookup(user, to).await,
-            _ => Lookup::default(),
+        let sees = match &msg {
+            ClientMsg::Invite { to, .. } => self.sees(user, to).await,
+            _ => false,
         };
 
         let fx = {
             let mut inner = self.inner.lock().await;
-            inner.handle(user, conn_id, msg, lookup)
+            inner.handle(user, conn_id, msg, sees)
         };
         self.spawn_effects(fx);
     }
@@ -1155,27 +992,15 @@ impl Registry {
     /// refused by the rate limit anyway: `charge_invite` used to cut it off before
     /// any read. There are no more queries than messages from a connection (§13),
     /// and an indexed read costs microseconds, so the trade is fair.
-    ///
-    /// Both questions in a single trip to the pool: they are always needed
-    /// together, and a second trip to the same database would cost another wait
-    /// on the SQLite mutex.
-    async fn lookup(&self, from: &UserId, to: &UserId) -> Lookup {
+    async fn sees(&self, from: &UserId, to: &UserId) -> bool {
         let directory = Arc::clone(&self.directory);
         let (from, to) = (from.clone(), to.clone());
-        tokio::task::spawn_blocking(move || {
-            let sees = directory.sees(&from, &to);
-            Lookup {
-                sees,
-                // An invisible subscriber's `invite` is refused either way — there
-                // is no point reading their tokens.
-                wakeable: sees && directory.wakeable(&to),
-            }
-        })
-        .await
-        .unwrap_or_else(|err| {
-            tracing::error!(%err, "directory task failed");
-            Lookup::default()
-        })
+        tokio::task::spawn_blocking(move || directory.sees(&from, &to))
+            .await
+            .unwrap_or_else(|err| {
+                tracing::error!(%err, "directory task failed");
+                false
+            })
     }
 
     pub async fn shutdown(&self) {
@@ -1203,15 +1028,6 @@ impl Registry {
                         tokio::time::sleep(delay).await;
                         this.inner.lock().await.expire_offline(&user, offline_gen);
                     }
-                }
-            });
-        }
-
-        for wake in fx.pushes {
-            let push = Arc::clone(&self.push);
-            tokio::spawn(async move {
-                if let Err(err) = push.wake(&wake.user, wake.call_id, &wake.from).await {
-                    tracing::warn!(user = %wake.user, %err, "push failed");
                 }
             });
         }

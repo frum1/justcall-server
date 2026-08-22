@@ -1,18 +1,4 @@
 #!/bin/sh
-# Installing justcall:
-#
-#   curl -fsSL https://raw.githubusercontent.com/frum1/justcall-server/main/install.sh | sh
-#
-# The script asks for a language, the install directory, the domain and the names
-# the client shows, then fetches docker-compose.yml and Caddyfile, writes .env
-# with the domain and the secrets, starts the containers and creates the first
-# administrator. Running it again is an upgrade: .env and the database stay as
-# they were, and every question comes pre-filled with the current value.
-#
-# Root is not required: the directory is asked for, and /opt/justcall is merely
-# the default when the script does happen to run as root. What is required is
-# docker with the compose plugin, free ports 80/443 and an A record for the
-# domain pointing at this machine — without it Let's Encrypt issues nothing.
 set -eu
 
 REPO=${JUSTCALL_REPO:-frum1/justcall-server}
@@ -23,17 +9,7 @@ START=yes
 ASSUME_YES=no
 ANSWER=""
 
-# Asking through /dev/tty: the script is normally run from a pipe, so its own
-# text — not the user — is what sits on stdin. The device is opened for real and
-# not merely tested with -r: without a controlling terminal (a systemd unit, a
-# cron job) /dev/tty is right there in place and still refuses to open.
 if (exec 3<>/dev/tty) 2>/dev/null; then TTY=/dev/tty; else TTY=""; fi
-
-# ------------------------------------------------------------------ language
-#
-# Everything the script says exists twice, side by side at the point of use:
-# `t <english> <russian>`. The guess from the locale is only a default for the
-# question asked further down.
 
 case "${JUSTCALL_LANG:-${LC_ALL:-${LANG:-}}}" in
 ru | ru[_.-]* | RU | Russian | russian) RU=yes ;;
@@ -117,10 +93,22 @@ row() { # <label> <value> — a column that does not slide about in Russian:
 	printf "      %s%s  %s\n" "$1" "$_p" "$2"
 }
 
-# Trims the ends and throws away control characters: a stray tab or a pasted
-# newline inside .env turns into a broken variable that only shows up later,
-# as a container refusing to start.
-clean() { printf '%s' "$1" | tr -d '\000-\037' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+ESC=$(printf '\033')
+
+# `read` in /bin/sh has no line editing: an arrow key, Home or Delete does not
+# move the cursor, it puts its own escape sequence straight into the answer —
+# and the whole of `\033[A` except the invisible first byte would settle in
+# .env as text. So the sequences go first, the leftover control characters
+# second, the spaces at the ends third.
+# LC_ALL=C throughout: in a UTF-8 locale a range like [@-~] goes by collation
+# and stops matching part of what it names. Deleting is byte-wise, and every
+# byte deleted here is ASCII, so a Cyrillic name comes through untouched.
+clean() {
+	printf '%s' "$1" |
+		LC_ALL=C sed -e "s,${ESC}\[[0-9;?]*[@-~],,g" -e "s,${ESC}O[@-~],,g" -e "s,${ESC}[ -~],,g" |
+		LC_ALL=C tr -d '\000-\037\177' |
+		LC_ALL=C sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
 
 # ---------------------------------------------------------------- arguments
 
@@ -215,8 +203,8 @@ fi
 # ------------------------------------------------------------------- checks
 
 step "$(t 'Environment' 'Проверка окружения')"
-info "$(t 'What has to be in place before anything is written to disk.' \
-	'Что должно быть на месте, прежде чем что-то попадёт на диск.')"
+info "$(t 'What has to be in place before anything changes.' \
+	'Что должно быть на месте до любых изменений.')"
 
 command -v docker >/dev/null 2>&1 ||
 	die "$(t 'docker is not installed. Install it: https://docs.docker.com/engine/install/' \
@@ -257,8 +245,11 @@ fi
 # ---------------------------------------------------------------- directory
 
 step "$(t 'Install directory' 'Каталог установки')"
-info "$(t 'Three files live there: docker-compose.yml, Caddyfile and .env with the secrets. The database itself is in a docker volume, not here.' \
-	'Там будут лежать три файла: docker-compose.yml, Caddyfile и .env с секретами. Сама база — в docker-томе, а не здесь.')"
+info "$(t 'Three files: docker-compose.yml, Caddyfile and .env with the secrets. The database is in a docker volume, not here.' \
+	'Три файла: docker-compose.yml, Caddyfile и .env с секретами. База — в docker-томе, не здесь.')"
+
+info "$(t 'The answers are edited with Backspace only: /bin/sh knows nothing of arrow keys.' \
+	'Ответы правятся только Backspace: /bin/sh не знает про стрелки.')"
 
 if [ -z "$DIR" ]; then
 	if [ "$(id -u)" -eq 0 ]; then DIR=/opt/justcall; else DIR="$HOME/justcall"; fi
@@ -284,8 +275,8 @@ if [ -f "$ENV_FILE" ]; then
 	MODE=upgrade
 	ok "$(t 'found an existing install in %s — this run is an upgrade' \
 		'найдена установка в %s — этот запуск будет обновлением')" "$DIR"
-	info "$(t 'The secrets and the database stay as they are; every question is pre-filled with the current value.' \
-		'Секреты и база останутся прежними; каждый вопрос подставит текущее значение.')"
+	info "$(t 'Secrets and database stay as they are; the answers are pre-filled.' \
+		'Секреты и база останутся прежними; ответы подставятся текущие.')"
 else
 	MODE=fresh
 	ok "$(t 'installing into %s' 'ставим в %s')" "$DIR"
@@ -296,8 +287,8 @@ env_get() { sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | head -n1; }
 # ------------------------------------------------------------------- domain
 
 step "$(t 'Domain' 'Домен')"
-info "$(t 'Everything is derived from it: the Caddy site name and its certificate, invite links, the coturn realm and the TURN addresses handed to clients.' \
-	'Из него выводится всё: имя сайта для Caddy и его сертификат, ссылки-приглашения, realm для coturn и TURN-адреса для клиентов.')"
+info "$(t 'Everything is derived from it: the certificate, invite links, the TURN addresses for clients.' \
+	'Из него выводится всё: сертификат, ссылки-приглашения, TURN-адреса для клиентов.')"
 
 [ -n "$DOMAIN" ] || DOMAIN=$(env_get DOMAIN)
 
@@ -341,9 +332,9 @@ fi
 
 # ---------------------------------------------------------------- appearance
 
-step "$(t 'What the client will show' 'Что увидит клиент')"
-info "$(t 'These go to a signed-in client through GET /server-info. They are cosmetic and can be changed later in .env.' \
-	'Это отдаётся клиенту после входа через GET /server-info. Косметика — потом меняется в .env.')"
+step "$(t 'Information for users' 'Информация для пользователей')"
+info "$(t 'Users see this in the app, on the first screen and in the settings. Changed later in .env.' \
+	'Пользователи видят это в приложении: при первом заходе и в настройках. Потом меняется в .env.')"
 
 DISPLAY_NAME=$(env_get DISPLAY_NAME)
 ADMIN_DISPLAY_NAME=$(env_get ADMIN_DISPLAY_NAME)
@@ -356,8 +347,8 @@ ask "$(t 'Server name, as people see it' 'Название сервера, ка�
 DISPLAY_NAME=$(clean "$ANSWER")
 ask "$(t 'How the administrator is introduced' 'Как представлен администратор')" "$ADMIN_DISPLAY_NAME"
 ADMIN_DISPLAY_NAME=$(clean "$ANSWER")
-info "$(t 'Optional: where to write to the administrator — a handle or an address. Empty, and the line stays out of .env; a lone dash clears the one already there.' \
-	'Необязательно: куда писать администратору — ник или адрес. Пусто — строки в .env не будет; один дефис стирает уже записанную.')"
+info "$(t 'Optional: where to write to the administrator — a handle or an address. A lone dash clears the one already there.' \
+	'Необязательно: куда писать администратору — ник или адрес. Один дефис стирает уже записанный.')"
 ask "$(t 'Administrator contact' 'Контакт администратора')" "$ADMIN_CONTACT"
 ADMIN_CONTACT=$(clean "$ANSWER")
 [ "$ADMIN_CONTACT" != "-" ] || ADMIN_CONTACT=""
@@ -395,9 +386,6 @@ fi
 # --------------------------------------------------------------- stand files
 
 step "$(t 'docker-compose.yml and Caddyfile' 'docker-compose.yml и Caddyfile')"
-info "$(t 'The stack description, taken from the repository %s@%s. These two files are not edited by hand: everything that differs between installs lives in .env.' \
-	'Описание стенда, берётся из репозитория %s@%s. Эти два файла руками не правят: всё, что различается между установками, лежит в .env.')" "$REPO" "$REF"
-
 BASE="https://raw.githubusercontent.com/$REPO/$REF"
 
 fetch() { # <url> <destination>
@@ -499,8 +487,6 @@ if [ -z "$(env_get JWT_SECRET)" ]; then
 		'сгенерирован JWT_SECRET — им подписываются токены входа')"
 fi
 chmod 600 "$ENV_FILE"
-info "$(t 'Mode 0600: JWT_SECRET is in there, and with it a token of any role can be forged.' \
-	'Права 0600: внутри JWT_SECRET, а с ним подделывается токен любой роли.')"
 
 if [ "$START" = no ]; then
 	printf "\n${GRN}${B}%s${R}\n" "$(t 'Ready: the directory is prepared, no containers were started.' \
@@ -521,14 +507,12 @@ compose() { docker compose -f "$DIR/docker-compose.yml" "$@" </dev/null; }
 compose_tty() { docker compose -f "$DIR/docker-compose.yml" "$@" <"$TTY"; }
 
 step "$(t 'Images' 'Образы')"
-info "$(t 'Nothing is built here: the server image comes ready from GHCR, and Caddy and coturn are the official ones.' \
-	'Здесь ничего не собирается: образ сервера приходит готовым из GHCR, Caddy и coturn — официальные.')"
 compose pull --quiet
 ok "$(t 'pulled' 'скачаны')"
 
 step "$(t 'Starting up' 'Запуск')"
-info "$(t 'app — the server itself, its port is not published; caddy — the only one on 80/443; coturn — the relay, in the host network namespace.' \
-	'app — сам сервер, его порт наружу не опубликован; caddy — единственный на 80/443; coturn — ретранслятор, в сетевом пространстве хоста.')"
+info "$(t 'app — the server itself, reached through the reverse proxy and not exposed on its own; caddy — the only one on 80/443; coturn — the relay, in the host network namespace.' \
+	'app — сам сервер, ходит через реверс-прокси и наружу не торчит; caddy — единственный на 80/443; coturn — релей, в сетевом пространстве хоста.')"
 compose up -d
 ok "$(t 'containers are up' 'контейнеры подняты')"
 
@@ -578,20 +562,25 @@ elif [ -z "$TTY" ]; then
 	info "%s" "docker compose -f $DIR/docker-compose.yml exec app justcallctl user add root --admin"
 	info "%s" "docker compose -f $DIR/docker-compose.yml exec app justcallctl user phone root '+1 555 000-0001'"
 else
-	info "$(t 'The account is created straight in the database — the server is not asked. It gets the admin role: access to calls, online and status.' \
-		'Учётная запись заводится прямо в базе — сервер об этом не спрашивают. Роль будет admin: доступ к calls, online и status.')"
+	info "$(t 'The account gets the admin role: access to calls, online and status.' \
+		'Учётная запись получит роль admin: доступ к calls, online и status.')"
 	ask "$(t 'Login' 'Логин')" root
 	login=$(clean "$ANSWER")
 	[ -n "$login" ] || login=root
 
 	info "$(t 'Now the password — it is typed blind, twice.' 'Теперь пароль — вводится вслепую, дважды.')"
+	# `exec` hands the terminal over to the container and can give it back in a
+	# different mode — after which everything typed comes out mangled, in this
+	# run and in the next one. So the settings are noted down and put back.
+	_stty=$(stty -g <"$TTY" 2>/dev/null || true)
 	if compose_tty exec app justcallctl user add "$login" --admin; then
+		[ -z "$_stty" ] || stty "$_stty" <"$TTY" 2>/dev/null || true
 		ok "$(t 'the administrator %s is created' 'администратор %s создан')" "$login"
 
 		# The number is what people find each other by: there is no other
 		# directory in the app, so an account without one is invisible.
-		info "$(t 'The number is the only way subscribers find each other — 5 to 20 digits, the format does not matter.' \
-			'Номер — единственный способ, которым абоненты находят друг друга: от 5 до 20 цифр, формат не важен.')"
+		info "$(t 'The number is how subscribers find each other — 5 to 20 digits, the format does not matter.' \
+			'По номеру абоненты находят друг друга: от 5 до 20 цифр, формат не важен.')"
 		while :; do
 			ask "$(t 'Phone number (e.g. +1 555 000-0001)' 'Номер телефона (например +7 900 123-45-67)')" ""
 			phone=$(clean "$ANSWER")
@@ -613,11 +602,11 @@ else
 
 		ask_yn "$(t 'Issue an invite link for someone right away?' 'Выпустить ссылку-приглашение прямо сейчас?')" n
 		if [ "$ANSWER" = yes ]; then
-			info "$(t 'The token lives in the fragment of the link and never reaches the server. Good for 48 hours.' \
-				'Токен живёт во фрагменте ссылки и до сервера не доходит. Действует 48 часов.')"
+			info "$(t 'The link is good for 48 hours.' 'Ссылка действует 48 часов.')"
 			compose exec -T app justcallctl invite create --by "$login" || true
 		fi
 	else
+		[ -z "$_stty" ] || stty "$_stty" <"$TTY" 2>/dev/null || true
 		# A mismatched password or a taken login: not a reason to drop out of the
 		# script — everything else is already in place.
 		login=""

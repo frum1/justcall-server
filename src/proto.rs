@@ -172,10 +172,6 @@ pub enum Role {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallStatus {
-    /// §14: the callee is offline and a push wake-up went out. The invite is held
-    /// and is delivered as soon as they bring a connection up. If nothing happens
-    /// within `WAKE_TIMEOUT_SECS`, the call ends with `ended{unreachable}`.
-    Waking,
     /// invite accepted, the invitation delivered, the UI not yet confirmed.
     Inviting,
     /// the callee sent `ringing`.
@@ -198,10 +194,6 @@ pub enum Reason {
     Timeout,
     PeerOffline,
     ServerError,
-    /// §14: the subscriber was woken by push but never connected. Distinct from
-    /// `timeout` ("the phone rang, nobody picked up") — for the client these are
-    /// two different lines in the call log.
-    Unreachable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -463,111 +463,69 @@ fn a_contact_list_has_a_ceiling() {
     ));
 }
 
-// --------------------------------------------------------------- push tokens
+// ------------------------------------------------------- server-side secrets
 
 #[test]
-fn a_push_token_is_bound_to_the_account() {
-    let store = seeded();
-    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
-
-    store
-        .set_push_token(&uid("alice"), "device-a", Platform::Android)
-        .unwrap();
-    store
-        .set_push_token(&uid("alice"), "device-b", Platform::Ios)
-        .unwrap();
-
-    assert!(store.has_push_tokens(&uid("alice")).unwrap());
-    let mut tokens = store.push_tokens(&uid("alice")).unwrap();
-    tokens.sort();
-    assert_eq!(tokens, vec!["device-a", "device-b"]);
-    assert!(store.push_tokens(&uid("root")).unwrap().is_empty());
-}
-
-#[test]
-fn registering_a_token_again_moves_it_instead_of_cloning_it() {
-    let store = seeded();
-    store
-        .set_push_token(&uid("alice"), "device-a", Platform::Android)
-        .unwrap();
-    // The same phone, signed in under another account.
-    store
-        .set_push_token(&uid("root"), "device-a", Platform::Android)
-        .unwrap();
-
-    assert!(
-        store.push_tokens(&uid("alice")).unwrap().is_empty(),
-        "the wake-up must not go to the phone's previous owner"
-    );
-    assert_eq!(store.push_tokens(&uid("root")).unwrap(), vec!["device-a"]);
-}
-
-#[test]
-fn only_the_owner_can_take_a_token_off() {
-    let store = seeded();
-    store
-        .set_push_token(&uid("alice"), "device-a", Platform::Android)
-        .unwrap();
-
-    assert!(
-        !store.delete_push_token(&uid("root"), "device-a").unwrap(),
-        "somebody else's token is not removed by knowing it alone"
-    );
-    assert!(store.has_push_tokens(&uid("alice")).unwrap());
-
-    assert!(store.delete_push_token(&uid("alice"), "device-a").unwrap());
-    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
-    // Removing it twice is not an error: the endpoint is idempotent.
-    assert!(!store.delete_push_token(&uid("alice"), "device-a").unwrap());
-}
-
-#[test]
-fn an_unregistered_token_is_forgotten_without_asking_whose_it_is() {
-    let store = seeded();
-    store
-        .set_push_token(&uid("alice"), "device-a", Platform::Android)
-        .unwrap();
-
-    assert!(store.forget_push_token("device-a").unwrap());
-    assert!(!store.forget_push_token("device-a").unwrap());
-    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
-}
-
-#[test]
-fn the_oldest_devices_fall_off_the_list() {
-    let store = seeded();
-    for n in 0..MAX_PUSH_TOKENS + 3 {
+fn a_generated_secret_outlives_the_process() {
+    let path = temp_path("secret");
+    let first = {
+        let store = Store::open(&path).unwrap();
         store
-            .set_push_token(&uid("alice"), &format!("device-{n:02}"), Platform::Android)
+            .secret_or_create(JWT_SECRET_KEY, || "made-up".into())
+            .unwrap()
+    };
+    assert_eq!(first, "made-up", "nothing stored yet, so ours is taken");
+
+    // Reopening is what a restart looks like from here: the stored value wins and
+    // the freshly generated one is thrown away. Were it otherwise, every restart
+    // would sign every user out.
+    let store = Store::open(&path).unwrap();
+    let second = store
+        .secret_or_create(JWT_SECRET_KEY, || "a different one".into())
+        .unwrap();
+    assert_eq!(second, first);
+
+    // Keys do not bleed into each other.
+    let other = store
+        .secret_or_create("something_else", || "other".into())
+        .unwrap();
+    assert_eq!(other, "other");
+    assert_eq!(
+        store
+            .secret_or_create(JWT_SECRET_KEY, || "nope".into())
+            .unwrap(),
+        first
+    );
+
+    cleanup(&path);
+}
+
+/// A table added to `SCHEMA` by a later build has to reach a database that
+/// already carries the current version, so the schema is applied on **every**
+/// open and not only when the version moves. Gated behind the version bump, such
+/// a table is never created at all and the first query against it fails at
+/// start-up — which is exactly how the server refused to come up once.
+#[test]
+fn the_schema_is_reapplied_on_every_open() {
+    let path = temp_path("reschema");
+    {
+        let store = Store::open(&path).unwrap();
+        store
+            .lock()
+            .execute_batch("DROP TABLE server_secrets")
             .unwrap();
     }
 
-    let tokens = store.push_tokens(&uid("alice")).unwrap();
-    assert_eq!(tokens.len(), MAX_PUSH_TOKENS);
-    // The oldest are evicted: the first three registrations.
-    assert!(!tokens.contains(&"device-00".to_string()));
-    assert!(tokens.contains(&"device-12".to_string()));
-}
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store
+            .secret_or_create(JWT_SECRET_KEY, || "back again".into())
+            .unwrap(),
+        "back again",
+        "the missing table has to be recreated on open"
+    );
 
-#[test]
-fn a_token_cannot_outlive_its_account() {
-    let store = seeded();
-    store
-        .set_push_token(&uid("alice"), "device-a", Platform::Android)
-        .unwrap();
-    store.remove(&uid("alice")).unwrap();
-
-    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
-    assert!(!store.forget_push_token("device-a").unwrap());
-}
-
-#[test]
-fn a_token_of_a_missing_user_is_refused() {
-    let store = seeded();
-    assert!(matches!(
-        store.set_push_token(&uid("nobody"), "device-a", Platform::Android),
-        Err(StoreError::NoSuchUser { .. })
-    ));
+    cleanup(&path);
 }
 
 // -------------------------------------------------------------------- invites

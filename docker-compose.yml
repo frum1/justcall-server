@@ -16,8 +16,6 @@ services:
     volumes:
       # users.db. Backup: docker compose cp app:/data/users.db ./users.db.bak
       - data:/data
-      # Push (§14 in the README): drop firebase.json next to this file and uncomment.
-      # - ./firebase.json:/app/firebase.json:ro
     networks:
       - internal
 

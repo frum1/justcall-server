@@ -30,6 +30,11 @@ struct Server {
     child: Child,
     port: u16,
     users_db: PathBuf,
+    /// Everything needed to start the very same server again — see
+    /// [`Server::restart`].
+    cwd: PathBuf,
+    secrets: bool,
+    extra: Vec<(String, String)>,
     /// argon2 is slow, so a token per login is fetched exactly once.
     tokens: Mutex<HashMap<String, String>>,
 }
@@ -61,51 +66,37 @@ impl Server {
         secrets: bool,
         extra: &[(&str, &str)],
     ) -> Server {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_justcall"));
-        command
-            .env("BIND_ADDR", format!("127.0.0.1:{port}"))
-            .env(
-                "TURN_URLS",
-                "turns:turn.example.com:443?transport=tcp,turn:turn.example.com:3478",
-            )
-            .env("TURN_TTL_SECS", "21600")
-            .env("RING_TIMEOUT_SECS", "2")
-            .env("CONNECT_TIMEOUT_SECS", "2")
-            .env("RECONNECT_GRACE_SECS", "2")
-            .env("WS_PING_INTERVAL_SECS", "1")
-            .env("WS_PONG_TIMEOUT_SECS", "30")
-            .env("USERS_DB", &users_db)
-            .env("JWT_TTL_SECS", "3600")
-            .env("MAX_MSG_BYTES", "65536")
-            .env("DOMAIN", format!("http://127.0.0.1:{port}"))
-            .env("RUST_LOG", "warn")
-            // Environment variables win over .env: dotenvy does not overwrite what
-            // is already set, so the developer's settings do not disturb the tests.
-            .current_dir(cwd)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-
-        if secrets {
-            command
-                .env("TURN_SECRET", "test-secret")
-                .env("JWT_SECRET", "e2e-secret-key-of-sufficient-length");
-        } else {
-            // Inheriting from `cargo test` would defeat the whole point of the check.
-            command.env_remove("TURN_SECRET").env_remove("JWT_SECRET");
-        }
-        for (key, value) in extra {
-            command.env(key, value);
-        }
-
-        let child = command.spawn().expect("server binary starts");
+        let child = spawn_server(port, &users_db, cwd, secrets, extra);
         let server = Server {
             child,
             port,
             users_db,
+            cwd: cwd.to_path_buf(),
+            secrets,
+            extra: extra
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
             tokens: Mutex::new(HashMap::new()),
         };
         server.await_ready().await;
         server
+    }
+
+    /// Stops the process and starts it again on the same port, the same database
+    /// and the same working directory — the plain restart an operator does. The
+    /// tokens already fetched are deliberately kept: whether they still work is
+    /// the whole question.
+    async fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let extra: Vec<(&str, &str)> = self
+            .extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        self.child = spawn_server(self.port, &self.users_db, &self.cwd, self.secrets, &extra);
+        self.await_ready().await;
     }
 
     async fn await_ready(&self) {
@@ -275,6 +266,53 @@ impl Server {
     }
 }
 
+/// Starts the server binary. Split out of [`Server::start_with`] so that
+/// [`Server::restart`] can bring up the very same process again.
+fn spawn_server(
+    port: u16,
+    users_db: &Path,
+    cwd: &Path,
+    secrets: bool,
+    extra: &[(&str, &str)],
+) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_justcall"));
+    command
+        .env("BIND_ADDR", format!("127.0.0.1:{port}"))
+        .env(
+            "TURN_URLS",
+            "turns:turn.example.com:443?transport=tcp,turn:turn.example.com:3478",
+        )
+        .env("TURN_TTL_SECS", "21600")
+        .env("RING_TIMEOUT_SECS", "2")
+        .env("CONNECT_TIMEOUT_SECS", "2")
+        .env("RECONNECT_GRACE_SECS", "2")
+        .env("WS_PING_INTERVAL_SECS", "1")
+        .env("WS_PONG_TIMEOUT_SECS", "30")
+        .env("USERS_DB", users_db)
+        .env("JWT_TTL_SECS", "3600")
+        .env("MAX_MSG_BYTES", "65536")
+        .env("DOMAIN", format!("http://127.0.0.1:{port}"))
+        .env("RUST_LOG", "warn")
+        // Environment variables win over .env: dotenvy does not overwrite what
+        // is already set, so the developer's settings do not disturb the tests.
+        .current_dir(cwd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+
+    if secrets {
+        command
+            .env("TURN_SECRET", "test-secret")
+            .env("JWT_SECRET", "e2e-secret-key-of-sufficient-length");
+    } else {
+        // Inheriting from `cargo test` would defeat the whole point of the check.
+        command.env_remove("TURN_SECRET").env_remove("JWT_SECRET");
+    }
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    command.spawn().expect("server binary starts")
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -337,41 +375,51 @@ async fn missing_secrets_are_generated_and_survive_a_restart() {
     let env_file = dir.join(".env");
 
     // Neither JWT_SECRET nor TURN_SECRET — the server has to come up on its own.
-    let server = Server::start_with(port, users_db.clone(), &dir, false, &[]).await;
+    let mut server = Server::start_with(port, users_db.clone(), &dir, false, &[]).await;
     let token = server.token("alice").await;
 
+    // TURN_SECRET goes to .env, because coturn reads it from there.
     let written = std::fs::read_to_string(&env_file).expect(".env was created");
-    let jwt = written
-        .lines()
-        .find_map(|l| l.strip_prefix("JWT_SECRET="))
-        .expect("JWT_SECRET was written");
     let turn = written
         .lines()
         .find_map(|l| l.strip_prefix("TURN_SECRET="))
         .expect("TURN_SECRET was written");
-    assert!(jwt.len() >= 32, "the key is too short: {}", jwt.len());
-    assert_ne!(jwt, turn, "the secrets have to be independent");
+    assert!(turn.len() >= 32, "the relay secret is too short");
+    // The signing key does not: an env file the server writes for itself is not
+    // durable — under docker it lives inside the container. It goes to the
+    // database instead, and the check below is what that buys.
+    assert!(
+        !written.contains("JWT_SECRET="),
+        "the signing key must not be written to .env: {written}"
+    );
 
     // The coturn credentials are computed from the freshly generated secret.
     let mut alice = server.connect_with_token(&token).await;
     let ready = alice.expect("ready").await;
     assert!(!ready["turn"]["credential"].as_str().unwrap().is_empty());
     drop(alice);
-    drop(server);
 
-    // A restart in the same directory: the signing key came from .env, so a token
-    // issued before the restart is still valid.
-    // (We recreate the store: the previous server's Drop removed it.)
-    let restarted = Server::start_with(port, seed_users(port), &dir, false, &[]).await;
-    let mut alice = restarted.connect_with_token(&token).await;
+    // A plain restart on the same database: the token issued before it still works.
+    server.restart().await;
+    let mut alice = server.connect_with_token(&token).await;
     assert_eq!(alice.expect("ready").await["userId"], json!("alice"));
+    drop(alice);
 
-    let after = std::fs::read_to_string(&env_file).unwrap();
+    // And the case that used to sign everybody out: `docker compose up -d` after
+    // an image update recreates the container, so the working directory — .env
+    // and all — is gone, while the database sits on a volume and stays. The
+    // signing key has to come back from the database, not be invented anew.
+    std::fs::remove_file(&env_file).expect("remove .env");
+    server.restart().await;
+    let mut alice = server.connect_with_token(&token).await;
     assert_eq!(
-        after.matches("JWT_SECRET=").count(),
-        1,
-        "a second start must not append the secret again"
+        alice.expect("ready").await["userId"],
+        json!("alice"),
+        "a token issued before the restart must still be valid"
     );
+
+    let (status, _) = server.request("GET", "/me", Some(&token), None).await;
+    assert_eq!(status, 200, "and the HTTP API accepts it too");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1169,9 +1217,6 @@ async fn server_info_reflects_configured_identity() {
             "admin_display_name": "Frum",
             "admin_contact": "@frum_tg",
             "min_client_version": 3,
-            // FCM is not configured in the tests: a permanent connection is all
-            // the client has.
-            "fcm_supported": false,
         })
     );
 }
@@ -1671,118 +1716,11 @@ async fn contacts_need_a_token() {
     }
 }
 
-// -------------------------------------------------------------- push tokens
-
+/// §9.2: a call to someone who holds no connection is refused at once — the
+/// server has no other way to reach them.
 #[tokio::test]
-async fn a_push_token_is_registered_and_taken_back() {
+async fn an_offline_callee_is_user_offline() {
     let server = Server::start().await;
-    let token = server.token("alice").await;
-
-    let (status, body) = server
-        .request(
-            "POST",
-            "/me/push-token",
-            Some(&token),
-            Some(json!({ "token": "device-alice-1", "platform": "android" })),
-        )
-        .await;
-    assert_eq!(status, 204, "{body}");
-
-    // A repeat is not an error: FCM rotates the token whenever it likes, and the
-    // client sends it on every sign-in.
-    let (status, _) = server
-        .request(
-            "POST",
-            "/me/push-token",
-            Some(&token),
-            Some(json!({ "token": "device-alice-1", "platform": "android" })),
-        )
-        .await;
-    assert_eq!(status, 204);
-
-    // The platform is optional: there is no other client yet.
-    let (status, _) = server
-        .request(
-            "POST",
-            "/me/push-token",
-            Some(&token),
-            Some(json!({ "token": "device-alice-2" })),
-        )
-        .await;
-    assert_eq!(status, 204);
-
-    let (status, _) = server
-        .request(
-            "DELETE",
-            "/me/push-token",
-            Some(&token),
-            Some(json!({ "token": "device-alice-1" })),
-        )
-        .await;
-    assert_eq!(status, 204);
-
-    // Removing an unknown token is a success too: the endpoint is idempotent, and
-    // "no such token" must not reveal whose it is.
-    let (status, _) = server
-        .request(
-            "DELETE",
-            "/me/push-token",
-            Some(&token),
-            Some(json!({ "token": "device-of-someone-else" })),
-        )
-        .await;
-    assert_eq!(status, 204);
-}
-
-#[tokio::test]
-async fn a_push_token_is_checked_before_it_reaches_the_database() {
-    let server = Server::start().await;
-    let token = server.token("bob").await;
-
-    for bad in [json!(""), json!("   "), json!("with a space inside")] {
-        let (status, body) = server
-            .request(
-                "POST",
-                "/me/push-token",
-                Some(&token),
-                Some(json!({ "token": bad })),
-            )
-            .await;
-        assert_eq!(status, 400, "{bad} → {body}");
-        assert_eq!(body["code"], json!("bad_request"));
-    }
-
-    // An unknown platform is cut off while parsing the request.
-    let (status, _) = server
-        .request(
-            "POST",
-            "/me/push-token",
-            Some(&token),
-            Some(json!({ "token": "device-bob-1", "platform": "symbian" })),
-        )
-        .await;
-    assert_eq!(status, 422);
-
-    for method in ["POST", "DELETE"] {
-        let (status, _) = server
-            .request(
-                method,
-                "/me/push-token",
-                None,
-                Some(json!({ "token": "device-bob-1" })),
-            )
-            .await;
-        assert_eq!(status, 401, "{method} without a token");
-    }
-}
-
-/// The fallback (§14): FCM is not configured on the server and nobody has a
-/// token — a call to an offline subscriber answers exactly as it did before push.
-#[tokio::test]
-async fn without_fcm_an_offline_callee_is_still_user_offline() {
-    let server = Server::start().await;
-    let (_, info) = server.get_as("/server-info", "alice").await;
-    assert_eq!(info["fcm_supported"], json!(false));
 
     let mut alice = server.connect("alice").await;
     alice.expect("ready").await;
