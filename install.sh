@@ -222,16 +222,16 @@ command -v docker >/dev/null 2>&1 ||
 	die "$(t 'docker is not installed. Install it: https://docs.docker.com/engine/install/' \
 		'docker не установлен. Поставьте его: https://docs.docker.com/engine/install/')"
 
-docker compose version >/dev/null 2>&1 ||
+docker compose version </dev/null >/dev/null 2>&1 ||
 	die "$(t 'docker is there, the compose plugin is not. Install docker-compose-plugin — the stack is described in docker-compose.yml.' \
 		'docker есть, а плагина compose нет. Поставьте docker-compose-plugin — стенд описан в docker-compose.yml.')"
 
-docker info >/dev/null 2>&1 ||
+docker info </dev/null >/dev/null 2>&1 ||
 	die "$(t 'docker does not answer. Start the daemon (systemctl start docker), or add yourself to the docker group (usermod -aG docker %s) and log in again — or run this script through sudo.' \
 		'docker не отвечает. Запустите демон (systemctl start docker) или добавьте себя в группу docker (usermod -aG docker %s) и перезайдите — либо запустите скрипт через sudo.')" \
 		"$(id -un)"
 
-_dv=$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)
+_dv=$(docker version --format '{{.Server.Version}}' </dev/null 2>/dev/null || true)
 ok "$(t 'docker %s with the compose plugin' 'docker %s с плагином compose')" "${_dv:-—}"
 
 command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 ||
@@ -247,7 +247,7 @@ fi
 
 # Rootless docker cannot bind 80/443 without help, and Caddy needs both for the
 # certificate. Better to say so now than to read it out of the logs later.
-if docker info 2>/dev/null | grep -qi 'rootless'; then
+if docker info </dev/null 2>/dev/null | grep -qi 'rootless'; then
 	warn "$(t 'docker runs in rootless mode: ports below 1024 are unavailable to it by default.' \
 		'docker работает в rootless-режиме: порты ниже 1024 ему по умолчанию недоступны.')"
 	info "$(t 'Allow them: sysctl net.ipv4.ip_unprivileged_port_start=80 (or grant CAP_NET_BIND_SERVICE to rootlesskit).' \
@@ -403,9 +403,9 @@ BASE="https://raw.githubusercontent.com/$REPO/$REF"
 fetch() { # <url> <destination>
 	tmp="$2.new"
 	if command -v curl >/dev/null 2>&1; then
-		curl -fsSL "$1" -o "$tmp" || die "$(t 'could not download %s' 'не удалось скачать %s')" "$1"
+		curl -fsSL "$1" -o "$tmp" </dev/null || die "$(t 'could not download %s' 'не удалось скачать %s')" "$1"
 	else
-		wget -qO "$tmp" "$1" || die "$(t 'could not download %s' 'не удалось скачать %s')" "$1"
+		wget -qO "$tmp" "$1" </dev/null || die "$(t 'could not download %s' 'не удалось скачать %s')" "$1"
 	fi
 	[ -s "$tmp" ] || die "$(t 'empty response for %s' 'пустой ответ на %s')" "$1"
 	mv "$tmp" "$2"
@@ -511,7 +511,14 @@ fi
 
 # ---------------------------------------------------------------- containers
 
-compose() { docker compose -f "$DIR/docker-compose.yml" "$@"; }
+# This script is normally read from stdin (curl … | sh), and that same stdin is
+# handed to whatever is run from it. `docker compose` — `exec` above all — reads
+# it and swallows the part of the script the shell has not parsed yet, which ends
+# as "unexpected end of file" somewhere in the middle. Hence /dev/null on every
+# call; the only one that needs a real terminal asks for it explicitly.
+compose() { docker compose -f "$DIR/docker-compose.yml" "$@" </dev/null; }
+
+compose_tty() { docker compose -f "$DIR/docker-compose.yml" "$@" <"$TTY"; }
 
 step "$(t 'Images' 'Образы')"
 info "$(t 'Nothing is built here: the server image comes ready from GHCR, and Caddy and coturn are the official ones.' \
@@ -530,7 +537,7 @@ printf "      ${D}%s${R}" "$(t 'waiting for the certificate for '"$DOMAIN"' (up 
 ready=no
 i=0
 while [ "$i" -lt 60 ]; do
-	if curl -fsS --max-time 5 "https://$DOMAIN/healthz" >/dev/null 2>&1; then
+	if curl -fsS --max-time 5 "https://$DOMAIN/healthz" </dev/null >/dev/null 2>&1; then
 		ready=yes
 		break
 	fi
@@ -578,7 +585,7 @@ else
 	[ -n "$login" ] || login=root
 
 	info "$(t 'Now the password — it is typed blind, twice.' 'Теперь пароль — вводится вслепую, дважды.')"
-	if compose exec app justcallctl user add "$login" --admin <"$TTY"; then
+	if compose_tty exec app justcallctl user add "$login" --admin; then
 		ok "$(t 'the administrator %s is created' 'администратор %s создан')" "$login"
 
 		# The number is what people find each other by: there is no other
