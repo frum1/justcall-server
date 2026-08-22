@@ -15,15 +15,26 @@ gives more control over every piece.
 It installs with a single command, with no need to clone the repository:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/frum1/justcall-server/main/install.sh \
-  | sudo sh -s -- call.example.com
+curl -fsSL https://raw.githubusercontent.com/frum1/justcall-server/main/install.sh | sh
 ```
 
-[install.sh](install.sh) fetches `docker-compose.yml` and `Caddyfile` into
-`/opt/justcall` (the `--dir` option changes the directory), writes an `.env`
-with the domain and two generated secrets, starts the containers and creates the
-first administrator. Running it again is an upgrade: the images are pulled anew,
-`.env` and the database stay as they were.
+[install.sh](install.sh) asks — in English or in Russian — for the install
+directory, the domain and the names the client shows (`DISPLAY_NAME`,
+`ADMIN_DISPLAY_NAME`, an optional `ADMIN_CONTACT`), then fetches
+`docker-compose.yml` and `Caddyfile` there, writes an `.env` with the domain and
+two generated secrets, starts the containers and creates the first
+administrator. Running it again is an upgrade: the images are pulled anew, the
+questions come pre-filled with the current values, and `.env` and the database
+stay as they were.
+
+Root is not required: the directory is asked for, and `/opt/justcall` is merely
+the default when the script does run as root — without it the default is
+`~/justcall`. Access to docker is what actually matters, and under rootless
+docker ports 80 and 443 have to be allowed separately
+(`net.ipv4.ip_unprivileged_port_start=80`), otherwise Caddy gets no certificate.
+Neither `--dir` nor `--yes` is needed for an ordinary install; `--yes` runs the
+whole thing unattended from `JUSTCALL_*` variables, and `install.sh --help`
+lists them.
 
 There are three containers: `app` (the server itself, which does not face
 outwards at all — its port is not published and only Caddy reaches it over the

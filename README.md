@@ -11,27 +11,34 @@ the document handed to the app developer.
 On a clean server it is a single command, with no need to clone the repository:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/frum1/justcall-server/main/install.sh \
-  | sudo sh -s -- call.example.com
+curl -fsSL https://raw.githubusercontent.com/frum1/justcall-server/main/install.sh | sh
 ```
 
-The script fetches `docker-compose.yml` and `Caddyfile`, writes an `.env` with
-the domain and fresh secrets, starts three containers — the server, Caddy (TLS
-and reverse proxy) and coturn (the TURN relay) — and asks for the login and
-phone number of the first administrator. There is nothing to build: the image
-comes ready from GHCR (`ghcr.io/frum1/justcall-server`), rebuilt on every push
-to `main`.
+The script asks — in English or in Russian, whichever you pick at the start —
+where to install, what the domain is and what name the client should show, then
+fetches `docker-compose.yml` and `Caddyfile`, writes an `.env` with the domain
+and fresh secrets, starts three containers (the server, Caddy for TLS and
+reverse proxying, coturn for the TURN relay) and creates the first
+administrator. There is nothing to build: the image comes ready from GHCR
+(`ghcr.io/frum1/justcall-server`), rebuilt on every push to `main`.
 
-You need docker with the compose plugin, free ports 80 and 443, and an A record
-for the domain pointing at this machine: a Let's Encrypt certificate is issued
-against proven ownership of the domain.
+Root is not needed — only access to docker; run it through `sudo` if you want
+the install to live in `/opt/justcall`, and without it if `~/justcall` (or any
+other directory you name) suits you. What is needed is docker with the compose
+plugin, free ports 80 and 443, and an A record for the domain pointing at this
+machine: a Let's Encrypt certificate is issued against proven ownership of the
+domain.
 
 Check: `curl https://<domain>/healthz` → `{"status":"ok"}`.
 
-It installs into `/opt/justcall` (change it with `--dir`) — three files live
-there: `docker-compose.yml`, `Caddyfile` and `.env`. Running the same command
-again is an upgrade: the images are pulled anew, `.env` and the database stay
-as they were.
+Three files live in the install directory: `docker-compose.yml`, `Caddyfile` and
+`.env`. Running the same command again is an upgrade: the images are pulled
+anew, every question comes pre-filled with the current value, and the secrets
+and the database stay as they were.
+
+For an unattended install there is `--yes`: it asks nothing and takes the values
+from `JUSTCALL_DOMAIN`, `JUSTCALL_DIR` and the rest of the `JUSTCALL_*`
+variables. `install.sh --help` lists them.
 
 **Configuration is one line.** Everything that differs between installs is
 `DOMAIN` in `.env`: the site name for Caddy, the invite links, the coturn realm
@@ -42,7 +49,7 @@ Phone numbers are mandatory: subscribers see each other only by number, which is
 why the script asks for the administrator's number right away.
 
 ```sh
-cd /opt/justcall
+cd /opt/justcall   # or wherever you installed it
 docker compose exec app justcallctl user add anna            # one more account
 docker compose exec app justcallctl invite create --by root  # or an invite link
 docker compose logs -f app                                   # logs
