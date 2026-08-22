@@ -1,5 +1,5 @@
-//! `justcallctl`: команды над хранилищем пользователей. Сервер здесь не нужен —
-//! именно этим свойством и пользуются при первичной настройке.
+//! `justcallctl`: the commands over the user store. No server is needed here —
+//! that property is exactly what the initial setup relies on.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -37,7 +37,7 @@ impl Ctl {
         let out = self.run(args);
         assert!(
             out.status.success(),
-            "{args:?} упало: {}",
+            "{args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
@@ -45,7 +45,7 @@ impl Ctl {
 
     fn fails(&self, args: &[&str]) -> String {
         let out = self.run(args);
-        assert!(!out.status.success(), "{args:?} должно было упасть");
+        assert!(!out.status.success(), "{args:?} should have failed");
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
 
@@ -53,7 +53,7 @@ impl Ctl {
         Store::open(&self.users_db).expect("store")
     }
 
-    /// Байты базы целиком — чтобы убедиться, что секретов в ней нет.
+    /// The database bytes in full — to make sure no secrets are in there.
     fn raw(&self) -> String {
         let mut all = Vec::new();
         for suffix in ["", "-wal"] {
@@ -84,19 +84,19 @@ fn uid(s: &str) -> UserId {
 #[test]
 fn creates_the_first_admin_from_scratch() {
     let ctl = Ctl::new("bootstrap");
-    // Файла нет вовсе — так выглядит установка с нуля.
+    // There is no file at all — that is what a fresh install looks like.
     assert!(!ctl.users_db.exists());
 
     let out = ctl.ok(&["user", "add", "root", "--admin"]);
     assert!(out.contains("root"), "{out}");
 
     let store = ctl.store();
-    let record = store.get(&uid("root")).unwrap().expect("root создан");
+    let record = store.get(&uid("root")).unwrap().expect("root was created");
     assert_eq!(record.role, Role::Admin);
     assert!(!record.disabled);
     assert!(record.created_at > 0);
 
-    // Пароль в базе только хешем.
+    // The password is in the database as a hash only.
     let raw = ctl.raw();
     assert!(!raw.contains(PASSWORD));
     assert!(raw.contains("$argon2"));
@@ -111,7 +111,7 @@ fn rejects_a_duplicate_and_an_invalid_login() {
     assert!(err.contains("alice"), "{err}");
 
     let err = ctl.fails(&["user", "add", "Alice"]);
-    assert!(err.contains("логин"), "{err}");
+    assert!(err.contains("login"), "{err}");
 
     let err = ctl.fails(&["user", "add", "ab"]);
     assert!(err.contains("3..=32"), "{err}");
@@ -128,7 +128,7 @@ fn weak_password_is_refused() {
     assert!(!out.status.success());
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("8"),
-        "должна быть названа минимальная длина"
+        "the minimum length has to be named"
     );
 }
 
@@ -141,10 +141,13 @@ fn lists_users_in_both_formats() {
     let table = ctl.ok(&["user", "list"]);
     assert!(table.contains("alice") && table.contains("root"), "{table}");
     assert!(table.contains("admin"), "{table}");
-    assert!(!table.contains("$argon2"), "хеши в выводе не нужны");
+    assert!(
+        !table.contains("$argon2"),
+        "hashes have no place in the output"
+    );
 
     let json = ctl.ok(&["user", "list", "--json"]);
-    let parsed: serde_json::Value = serde_json::from_str(&json).expect("валидный json");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
     assert_eq!(parsed.as_array().unwrap().len(), 2);
     assert!(!json.contains("passwordHash"));
 }
@@ -155,9 +158,12 @@ fn a_number_can_be_shown_set_and_cleared() {
     ctl.ok(&["user", "add", "alice"]);
     ctl.ok(&["user", "add", "bob"]);
 
-    assert!(ctl.ok(&["user", "phone", "alice"]).contains("не задан"));
+    assert!(
+        ctl.ok(&["user", "phone", "alice"])
+            .contains("no phone number")
+    );
 
-    // Значимы только цифры: оформление номера — дело вводящего.
+    // Only the digits matter: how a number is formatted is up to whoever types it.
     ctl.ok(&["user", "phone", "alice", "+7 (900) 123-45-67"]);
     assert_eq!(
         ctl.store().get(&uid("alice")).unwrap().unwrap().phone,
@@ -166,13 +172,13 @@ fn a_number_can_be_shown_set_and_cleared() {
     assert!(ctl.ok(&["user", "phone", "alice"]).contains("79001234567"));
     assert!(ctl.ok(&["user", "list"]).contains("79001234567"));
 
-    // Чужой номер занят, и своего у bob от этого не появляется.
+    // Somebody else's number is taken, and bob gains none of his own from it.
     let err = ctl.fails(&["user", "phone", "bob", "79001234567"]);
     assert!(err.contains("another account"), "{err}");
     assert_eq!(ctl.store().get(&uid("bob")).unwrap().unwrap().phone, None);
 
-    let err = ctl.fails(&["user", "phone", "bob", "не номер"]);
-    assert!(err.contains("номер"), "{err}");
+    let err = ctl.fails(&["user", "phone", "bob", "not a number"]);
+    assert!(err.contains("phone"), "{err}");
 
     ctl.ok(&["user", "phone", "alice", "--clear"]);
     assert_eq!(ctl.store().get(&uid("alice")).unwrap().unwrap().phone, None);
@@ -182,7 +188,7 @@ fn a_number_can_be_shown_set_and_cleared() {
 fn empty_store_is_not_an_error() {
     let ctl = Ctl::new("empty");
     let out = ctl.ok(&["user", "list"]);
-    assert!(out.contains("нет"), "{out}");
+    assert!(out.contains("no users"), "{out}");
 }
 
 #[test]
@@ -204,7 +210,7 @@ fn password_change_invalidates_the_old_one() {
         shared.verify(&uid("alice"), PASSWORD),
         Verdict::BadCredentials
     );
-    // Версия пароля выросла — все выданные до смены токены недействительны.
+    // The password version grew — every token issued before the change is void.
     assert_eq!(
         shared.verify(&uid("alice"), "another-password"),
         Verdict::Ok(Credentials {
@@ -221,7 +227,7 @@ fn disable_enable_and_role_changes() {
 
     ctl.ok(&["user", "disable", "alice"]);
     assert!(ctl.store().get(&uid("alice")).unwrap().unwrap().disabled);
-    assert!(ctl.ok(&["user", "list"]).contains("блок"));
+    assert!(ctl.ok(&["user", "list"]).contains("disabled"));
 
     ctl.ok(&["user", "enable", "alice"]);
     assert!(!ctl.store().get(&uid("alice")).unwrap().unwrap().disabled);
@@ -231,7 +237,7 @@ fn disable_enable_and_role_changes() {
         ctl.store().get(&uid("alice")).unwrap().unwrap().role,
         Role::Admin
     );
-    // Роль вне словаря отвергает сам разбор аргументов.
+    // A role outside the dictionary is rejected by argument parsing itself.
     assert!(
         !ctl.run(&["user", "role", "alice", "superuser"])
             .status
@@ -246,7 +252,7 @@ fn only_one_admin_may_exist_at_a_time() {
     ctl.ok(&["user", "add", "alice"]);
     ctl.ok(&["user", "add", "bob"]);
 
-    // Ни завести второго админа с ходу, ни повысить кого-то до него нельзя.
+    // Neither creating a second admin outright nor promoting anyone is allowed.
     let err = ctl.fails(&["user", "add", "carol", "--admin"]);
     assert!(err.contains("only one admin"), "{err}");
     assert!(ctl.store().get(&uid("carol")).unwrap().is_none());
@@ -258,15 +264,15 @@ fn only_one_admin_may_exist_at_a_time() {
         Role::User
     );
 
-    // Приглашение с ролью admin — тоже отказ, до всякой регистрации.
+    // An invite with the admin role is refused too, before any registration.
     let err = ctl.fails(&["invite", "create", "--by", "root", "--role", "admin"]);
     assert!(err.contains("only one admin"), "{err}");
 
-    // Переназначить ту же роль тому же человеку — не «второй админ», а
-    // no-op, и это должно проходить.
+    // Reassigning the same role to the same person is not a "second admin" but a
+    // no-op, and it has to go through.
     ctl.ok(&["user", "role", "root", "admin"]);
 
-    // Освободилось место — освободилась и возможность.
+    // The seat is free — and so is the possibility.
     ctl.ok(&["user", "role", "root", "user"]);
     ctl.ok(&["user", "role", "bob", "admin"]);
     assert_eq!(
@@ -286,7 +292,7 @@ fn removes_a_user_and_complains_about_a_missing_one() {
     assert!(err.contains("alice"), "{err}");
 }
 
-// -------------------------------------------------------------- приглашения
+// -------------------------------------------------------------------- invites
 
 #[test]
 fn an_invite_link_carries_the_token_in_the_fragment() {
@@ -298,23 +304,26 @@ fn an_invite_link_carries_the_token_in_the_fragment() {
         "create",
         "--by",
         "root",
-        "--url",
-        "https://call.example.com/",
+        "--domain",
+        "call.example.com",
         "--ttl",
         "12h",
     ]);
     let link = out.trim();
     assert!(link.starts_with("https://call.example.com/i#"), "{link}");
 
-    // Токен — после решётки, и на сервер браузером не отправляется.
+    // The token comes after the hash and is never sent to the server by a browser.
     let token = link.rsplit('#').next().unwrap();
-    assert_eq!(token.len(), 43, "32 байта в base64url");
+    assert_eq!(token.len(), 43, "32 bytes in base64url");
 
-    // В базе только хеш: по ней ссылку не восстановить.
+    // The database holds only the hash: the link cannot be reconstructed from it.
     assert!(!ctl.raw().contains(token));
 
-    // И приглашение действительно рабочее.
-    let invite = ctl.store().check_invite(token).expect("приглашение живо");
+    // And the invite really does work.
+    let invite = ctl
+        .store()
+        .check_invite(token)
+        .expect("the invite is alive");
     assert_eq!(invite.role, Role::User);
     assert_eq!(invite.created_by, "root");
 }
@@ -335,35 +344,35 @@ fn invite_ttl_accepts_human_units() {
         let actual = invite.expires_at - now;
         assert!(
             actual.abs_diff(expected) <= 2,
-            "{ttl}: ожидалось ~{expected} с, получилось {actual}"
+            "{ttl}: expected ~{expected} s, got {actual}"
         );
     }
 
     assert!(
-        ctl.fails(&["invite", "create", "--by", "root", "--ttl", "неделя"])
-            .contains("срок")
+        ctl.fails(&["invite", "create", "--by", "root", "--ttl", "a week"])
+            .contains("lifetime")
     );
     assert!(
         ctl.fails(&["invite", "create", "--by", "root", "--ttl", "0h"])
-            .contains("больше нуля")
+            .contains("greater than zero")
     );
 }
 
 #[test]
 fn invites_can_be_listed_and_revoked() {
     let ctl = Ctl::new("invite-list");
-    // `--by` — это только атрибуция в истории, не существующая учётка, и
-    // здесь нет ни одного пользователя: `--role admin` разрешён, пока
-    // админа вообще ни у кого нет.
+    // `--by` is attribution in the history only, not an existing account, and
+    // there is not a single user here: `--role admin` is allowed while nobody
+    // has an admin at all.
     let link = ctl.ok(&["invite", "create", "--by", "root", "--role", "admin"]);
     let token = link.trim().rsplit('#').next().unwrap().to_owned();
 
     let table = ctl.ok(&["invite", "list"]);
-    assert!(table.contains("активно"), "{table}");
+    assert!(table.contains("active"), "{table}");
     assert!(table.contains("admin"), "{table}");
     assert!(
         !table.contains(&token),
-        "сам токен в списке не показывается"
+        "the token itself is not shown in the list"
     );
 
     let rows: serde_json::Value =
@@ -372,7 +381,7 @@ fn invites_can_be_listed_and_revoked() {
     assert_eq!(id.len(), 12);
 
     ctl.ok(&["invite", "revoke", &id]);
-    assert!(ctl.ok(&["invite", "list"]).contains("отозвано"));
+    assert!(ctl.ok(&["invite", "list"]).contains("revoked"));
     assert!(matches!(
         ctl.store().check_invite(&token),
         Err(justcall::errors::StoreError::InviteRevoked)
@@ -385,13 +394,13 @@ fn invites_can_be_listed_and_revoked() {
 #[test]
 fn an_empty_invite_list_is_not_an_error() {
     let ctl = Ctl::new("invite-empty");
-    assert!(ctl.ok(&["invite", "list"]).contains("нет"));
+    assert!(ctl.ok(&["invite", "list"]).contains("no invites"));
 }
 
 #[test]
 fn live_commands_need_a_reachable_server() {
     let ctl = Ctl::new("remote");
-    // Порт заведомо никем не занят: важно, что ошибка внятная, а не паника.
+    // The port is certainly free: what matters is a clear error, not a panic.
     let out = ctl.run(&[
         "calls",
         "--url",
@@ -403,6 +412,9 @@ fn live_commands_need_a_reachable_server() {
     ]);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("ошибка"), "{err}");
-    assert!(!err.contains(PASSWORD), "пароль не должен попадать в вывод");
+    assert!(err.contains("error"), "{err}");
+    assert!(
+        !err.contains(PASSWORD),
+        "the password must not reach the output"
+    );
 }

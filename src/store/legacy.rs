@@ -1,8 +1,8 @@
-//! Перенос данных из `users.json` в базу.
+//! Migrating the data from `users.json` into the database.
 //!
-//! Нужен ровно один раз на установку: как только база создана, файл больше не
-//! читается. Переименовываем его после переноса, чтобы не осталось второго
-//! источника правды, но и не удаляем — пусть лежит рядом как резервная копия.
+//! Needed exactly once per install: once the database exists the file is never
+//! read again. We rename it after the migration so no second source of truth
+//! is left, but we do not delete it — let it sit there as a backup.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use super::{Role, Store};
 use crate::auth::UserId;
 use crate::errors::StoreError;
 
-/// Формат файла версий 1 и 2. Читаем обе: между ними отличались только
-/// приглашения и версия пароля, а они опциональны.
+/// The file format of versions 1 and 2. We read both: the only differences
+/// were invites and the password version, and both are optional.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FileFormat {
@@ -51,7 +51,7 @@ struct LegacyInvite {
     revoked: bool,
 }
 
-/// Ищет `users.json` рядом с базой и переносит его содержимое.
+/// Looks for `users.json` next to the database and migrates its contents.
 pub fn import_if_present(store: &Store) -> Result<(), StoreError> {
     let Some(path) = legacy_path(store.path()) else {
         return Ok(());
@@ -72,7 +72,8 @@ pub fn import_if_present(store: &Store) -> Result<(), StoreError> {
     let (users, invites) = write(store, &file)?;
     let backup = path.with_extension("json.imported");
     if let Err(err) = std::fs::rename(&path, &backup) {
-        // Данные уже в базе; не переименовали — не беда, но сказать надо.
+        // The data is in the database already; a failed rename is survivable,
+        // but worth saying out loud.
         tracing::warn!(path = %path.display(), %err,
             "imported the legacy store but could not rename the file");
     }
@@ -84,16 +85,16 @@ pub fn import_if_present(store: &Store) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Пишет одной транзакцией: половина перенесённых пользователей хуже, чем
-/// ни одного.
+/// Writes in a single transaction: half the users migrated is worse than none
+/// migrated at all.
 fn write(store: &Store, file: &FileFormat) -> Result<(usize, usize), StoreError> {
     let mut conn = store.conn.lock().expect("store connection mutex");
     let tx = conn.transaction().map_err(|e| store.db(e))?;
 
     let mut users = 0;
     for (login, record) in &file.users {
-        // Логин, не проходящий проверку, до сих пор не мог попасть в файл;
-        // если попал — пропускаем его громко, а не роняем весь перенос.
+        // A login that fails validation could never get into the file before;
+        // if one did, skip it loudly instead of failing the whole migration.
         let Ok(user) = UserId::new(login.clone()) else {
             tracing::error!(user = %login, "skipping an invalid login while importing");
             continue;
@@ -140,8 +141,8 @@ fn write(store: &Store, file: &FileFormat) -> Result<(usize, usize), StoreError>
     Ok((users, invites))
 }
 
-/// `…/users.db` → `…/users.json`. Путь берётся из самой базы, чтобы перенос
-/// работал и когда каталог не рабочий.
+/// `…/users.db` → `…/users.json`. The path comes from the database itself so
+/// the migration works even when the directory is not the working one.
 fn legacy_path(db: &Path) -> Option<PathBuf> {
     if db.as_os_str() == ":memory:" {
         return None;

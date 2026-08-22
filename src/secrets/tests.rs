@@ -21,15 +21,15 @@ fn entries() -> Vec<(&'static str, String)> {
 fn generated_secrets_are_long_random_and_env_safe() {
     let a = generate();
     let b = generate();
-    assert_ne!(a, b, "два вызова обязаны давать разные секреты");
-    // 32 байта в base64url без выравнивания.
+    assert_ne!(a, b, "two calls must produce different secrets");
+    // 32 bytes of base64url without padding.
     assert_eq!(a.len(), 43);
     assert!(a.len() >= crate::config::MIN_JWT_SECRET_LEN);
-    // Ни кавычек, ни пробелов, ни '=' — иначе строка в .env поедет.
+    // No quotes, no spaces, no '=' — otherwise the .env line falls apart.
     assert!(
         a.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-        "неожиданные символы в {a}"
+        "unexpected characters in {a}"
     );
 }
 
@@ -41,14 +41,14 @@ fn creates_the_env_file_when_there_is_none() {
     let written = fs::read_to_string(&path).unwrap();
     assert!(written.contains("TURN_SECRET=turn-value"));
     assert!(written.contains("JWT_SECRET=jwt-value"));
-    assert!(written.contains("Сгенерировано автоматически"));
+    assert!(written.contains("Generated automatically"));
 
-    // Файл с секретами не должен быть доступен посторонним.
+    // A file holding secrets must not be readable by anyone else.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "права {:o}", mode & 0o777);
+        assert_eq!(mode & 0o777, 0o600, "mode {:o}", mode & 0o777);
     }
 
     let _ = fs::remove_file(path);
@@ -76,7 +76,7 @@ fn appends_without_touching_what_was_there() {
 #[test]
 fn does_not_glue_the_new_key_to_an_unterminated_line() {
     let path = temp_path("newline");
-    // Файл без перевода строки в конце — обычное дело после ручной правки.
+    // A file with no trailing newline is the usual result of a manual edit.
     fs::write(&path, "RUST_LOG=info").unwrap();
 
     persist(&path, &entries()).unwrap();
@@ -84,7 +84,7 @@ fn does_not_glue_the_new_key_to_an_unterminated_line() {
     let written = fs::read_to_string(&path).unwrap();
     assert!(
         written.lines().any(|line| line == "RUST_LOG=info"),
-        "исходная строка склеилась с новой: {written:?}"
+        "the existing line ran into the new one: {written:?}"
     );
     assert!(written.lines().any(|line| line == "JWT_SECRET=jwt-value"));
 
@@ -108,7 +108,7 @@ fn persisting_twice_keeps_both_blocks_readable() {
 fn unwritable_location_reports_an_error_instead_of_panicking() {
     let path = temp_path("nodir").join("nested").join(".env");
     assert!(persist(&path, &entries()).is_err());
-    // Тот же путь через announce: сервер обязан пережить неудачу сохранения.
+    // The same path through announce: the server must survive a failed save.
     announce_and_persist(Some(&path), &entries());
     announce_and_persist(None, &entries());
 }

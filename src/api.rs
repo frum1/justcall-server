@@ -1,11 +1,11 @@
-//! HTTP-API: вход, обновление токена, регистрация по приглашению, справочник
-//! абонентов и админские срезы.
+//! The HTTP API: sign-in, token refresh, registration by invite, the subscriber
+//! directory and the admin views.
 //!
-//! Админское API — **только чтение**. Приглашения умеет выпускать и
-//! `justcallctl` (без сети, роль на выбор), и сам сервер через
-//! `POST /me/invites` (любой вошедший, роль всегда `user`) — так участники
-//! домашней звонилки зовут друг друга сами, не дёргая администратора по
-//! каждому поводу.
+//! The admin API is **read-only**. Invites can be issued both by `justcallctl`
+//! (no network, any role) and by the server itself through `POST /me/invites`
+//! (anyone signed in, the role is always `user`) — that is how the members of a
+//! home calling app invite each other without pestering the administrator over
+//! every little thing.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -79,8 +79,8 @@ async fn login(
         return Err(ApiError::RateLimited);
     }
 
-    // argon2 считается десятки миллисекунд — это работа для блокирующего пула,
-    // иначе она встаёт поперёк рабочего потока рантайма.
+    // argon2 takes tens of milliseconds — work for the blocking pool, otherwise
+    // it stands in the way of a runtime worker thread.
     let store = Arc::clone(&app.users);
     let subject = user.clone();
     let password = req.password;
@@ -109,8 +109,8 @@ async fn login(
     }))
 }
 
-/// Продлевает сессию по ещё живому токену: пароль спрашивать не нужно.
-/// Истёкший токен не продлевается — это точка, где отзыв доступа срабатывает.
+/// Extends a session using a still-valid token: no need to ask for the password.
+/// An expired token is not extended — that is where revoking access takes effect.
 async fn refresh(
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -127,13 +127,14 @@ async fn refresh(
 
 // ------------------------------------------------------------- /server-info
 
-/// Имя сервера, отображаемое имя, контакт администратора и минимальная
-/// версия клиента — только для вошедших. `login` без пароля не пройдёт,
-/// а этой ручки на экране логина ещё нет; версию и контакт клиент узнаёт
-/// сразу после входа и держит на экране «о сервере».
+/// The server name, the display name, the admin contact and the minimum client
+/// version — for signed-in users only. `login` without a password gets nowhere,
+/// and this endpoint is not on the sign-in screen yet; the client learns the
+/// version and the contact right after signing in and keeps them on the "about
+/// the server" screen.
 ///
-/// Поля отдаются `snake_case`, не в общем для API `camelCase`: так их зовёт
-/// клиент.
+/// The fields are served in `snake_case`, not in the API-wide `camelCase`: that
+/// is what the client calls them.
 async fn server_info(
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -145,8 +146,8 @@ async fn server_info(
         "admin_display_name": app.cfg.admin_display_name,
         "admin_contact": app.cfg.admin_contact,
         "min_client_version": app.cfg.min_client_version,
-        // §14: умеет ли сервер будить офлайн-абонента пушем. `false` — клиенту
-        // остаётся постоянное соединение, иначе до него просто не дозвонятся.
+        // §14: can the server wake an offline subscriber by push. `false` leaves
+        // the client a permanent connection, otherwise it cannot be reached.
         "fcm_supported": app.cfg.fcm.is_some(),
     })))
 }
@@ -164,7 +165,7 @@ pub struct InviteCheckRequest {
 pub struct InviteCheckResponse {
     pub valid: bool,
     pub expires_at: u64,
-    /// Роль, которую получит зарегистрировавшийся.
+    /// The role the registering user will get.
     pub role: Role,
 }
 
@@ -176,8 +177,8 @@ pub struct RedeemRequest {
     pub password: String,
 }
 
-/// Токен приглашения передаётся **в теле**, а не в пути: так он не оседает
-/// в access-логах прокси, в истории браузера и в `Referer`.
+/// The invite token travels **in the body**, not in the path: that way it does
+/// not settle in proxy access logs, browser history and `Referer`.
 async fn invite_check(
     State(app): State<AppState>,
     Json(req): Json<InviteCheckRequest>,
@@ -193,8 +194,8 @@ async fn invite_check(
     }))
 }
 
-/// Регистрация: заводит учётку и сразу возвращает токен — отдельный вход после
-/// регистрации был бы лишним шагом на ровном месте.
+/// Registration: creates the account and returns a token right away — a separate
+/// sign-in after registering would be a step for nothing.
 async fn invite_redeem(
     State(app): State<AppState>,
     Json(req): Json<RedeemRequest>,
@@ -202,8 +203,8 @@ async fn invite_redeem(
     let user = UserId::new(req.login)
         .map_err(|msg| ApiError::BadRequest(format!("invalid login: {msg}")))?;
 
-    // Лимит на приглашение, а не на логин: перебирать тут нечего (256 бит),
-    // защищаемся от потока дорогих argon2 по одной и той же ссылке.
+    // The limit is per invite, not per login: there is nothing to brute-force
+    // here (256 bits), we guard against a stream of costly argon2 on one link.
     let key = format!("invite:{}", store::invite_id(&req.token));
     if !app.limiter.allow(&key) {
         return Err(ApiError::RateLimited);
@@ -233,21 +234,21 @@ async fn invite_redeem(
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InviteCreateResponse {
-    /// Ссылка целиком, с токеном в якоре — как и в `justcallctl`, показать
-    /// её повторно нельзя: в базе остаётся только SHA-256.
+    /// The whole link, token in the fragment — as in `justcallctl`, it cannot be
+    /// shown twice: only the SHA-256 stays in the database.
     pub url: String,
     pub expires_at: u64,
-    /// Всегда `user` — самостоятельно выпущенное приглашение не даёт роль
-    /// администратора, это и дальше только `justcallctl`.
+    /// Always `user` — a self-issued invite grants no administrator role, that
+    /// remains `justcallctl` territory.
     pub role: Role,
 }
 
-/// Пользователь зовёт кого-то сам — без администратора и без `justcallctl`.
+/// A user invites somebody themselves — no administrator, no `justcallctl`.
 ///
-/// Роль зарегистрировавшегося всегда `user`, независимо от роли того, кто
-/// выпустил ссылку: иначе любой вошедший получил бы способ наделать себе
-/// администраторов. Срок жизни фиксированный ([`SELF_INVITE_TTL_SECS`]) —
-/// это самостоятельная функция для «позвать знакомого», а не замена
+/// The role of whoever registers is always `user`, regardless of the role of the
+/// issuer: otherwise anyone signed in would have a way to mint administrators.
+/// The lifetime is fixed ([`SELF_INVITE_TTL_SECS`]) — this is a standalone
+/// "invite a friend" feature, not a replacement for
 /// `justcallctl invite create --ttl`.
 async fn create_invite(
     State(app): State<AppState>,
@@ -279,13 +280,13 @@ async fn create_invite(
     }))
 }
 
-/// Ошибка чтения из базы: наверх уходит 500 или 503, но не подробности.
+/// A read error from the database: a 500 or a 503 goes out, but no details.
 fn store_error(err: StoreError) -> ApiError {
     match err {
         StoreError::Locked { .. } => ApiError::custom(
             StatusCode::SERVICE_UNAVAILABLE,
             "store_busy",
-            "хранилище занято, попробуйте ещё раз",
+            "the store is busy, try again",
         ),
         other => {
             tracing::error!(%other, "store query failed");
@@ -294,44 +295,46 @@ fn store_error(err: StoreError) -> ApiError {
     }
 }
 
-/// Каждая причина отказа — свой код: клиенту нужно различать «ссылка испорчена»,
-/// «уже использована» и «логин занят», это разные экраны.
+/// Every reason for refusal gets its own code: the client has to tell "the link
+/// is broken", "already used" and "login taken" apart — different screens.
 fn invite_error(err: StoreError) -> ApiError {
     use StatusCode as S;
     match err {
         StoreError::NoSuchInvite { .. } => {
-            ApiError::custom(S::NOT_FOUND, "invite_invalid", "ссылка недействительна")
+            ApiError::custom(S::NOT_FOUND, "invite_invalid", "the link is not valid")
         }
         StoreError::InviteUsed => ApiError::custom(
             S::GONE,
             "invite_used",
-            "по этой ссылке уже зарегистрировались",
+            "somebody has already registered through this link",
         ),
-        StoreError::InviteRevoked => {
-            ApiError::custom(S::GONE, "invite_revoked", "ссылка отозвана администратором")
-        }
+        StoreError::InviteRevoked => ApiError::custom(
+            S::GONE,
+            "invite_revoked",
+            "the link was revoked by an administrator",
+        ),
         StoreError::InviteExpired => {
-            ApiError::custom(S::GONE, "invite_expired", "срок действия ссылки истёк")
+            ApiError::custom(S::GONE, "invite_expired", "the link has expired")
         }
         StoreError::AlreadyExists { user } => ApiError::custom(
             S::CONFLICT,
             "login_taken",
-            format!("логин {user} уже занят"),
+            format!("the login {user} is taken"),
         ),
         StoreError::WeakPassword { msg } => {
-            ApiError::custom(S::BAD_REQUEST, "weak_password", format!("пароль: {msg}"))
+            ApiError::custom(S::BAD_REQUEST, "weak_password", format!("password: {msg}"))
         }
-        // Приглашение с ролью admin, выпущенное про запас: пока оно ждало,
-        // администратор уже появился другим путём. Их по-прежнему ровно один.
+        // An admin invite issued just in case: while it waited, an administrator
+        // appeared by another route. There is still exactly one of them.
         StoreError::AdminAlreadyExists => ApiError::custom(
             S::CONFLICT,
             "admin_exists",
-            "администратор уже назначен, приглашение больше не годится",
+            "an administrator is already appointed, the invite is no longer usable",
         ),
         StoreError::Locked { .. } => ApiError::custom(
             S::SERVICE_UNAVAILABLE,
             "store_busy",
-            "хранилище занято, попробуйте ещё раз",
+            "the store is busy, try again",
         ),
         other => {
             tracing::error!(%other, "invite operation failed");
@@ -340,17 +343,16 @@ fn invite_error(err: StoreError) -> ApiError {
     }
 }
 
-/// Дорогие операции с паролем — под семафором, с потолком ожидания и в
-/// блокирующем пуле.
+/// Expensive password work — behind a semaphore, with a ceiling on waiting and
+/// in the blocking pool.
 ///
-/// Один argon2 стоит десятки миллисекунд и 19 МБ; без ограничения поток
-/// запросов на вход или регистрацию раскладывает сервер по памяти и CPU,
-/// причём даже несуществующие логины считают холостой хеш.
+/// One argon2 costs tens of milliseconds and 19 MB; without a cap a stream of
+/// sign-in or registration requests spreads the server thin over memory and CPU,
+/// and even non-existent logins compute a dummy hash.
 ///
-/// Одного семафора мало: он ограничивает счёт, но не длину очереди к нему.
-/// Ждать бесконечно — значит копить работу и заставлять живых пользователей
-/// стоять в очереди позади перебора, поэтому после [`HASH_WAIT_MAX`] запрос
-/// получает честный 503.
+/// A semaphore alone is not enough: it bounds the count, not the queue length.
+/// Waiting forever means piling up work and making real users queue behind the
+/// brute force, so after [`HASH_WAIT_MAX`] a request gets an honest 503.
 async fn hashing<T, F>(app: &AppState, work: F) -> Result<T, ApiError>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -359,14 +361,14 @@ where
     let queue = tokio::time::timeout(HASH_WAIT_MAX, Arc::clone(&app.hashing).acquire_owned());
     let permit = match queue.await {
         Ok(Ok(permit)) => permit,
-        // Семафор закрыт: такого в работающем сервере не бывает.
+        // The semaphore is closed: that does not happen in a running server.
         Ok(Err(_)) => return Err(ApiError::Internal),
         Err(_) => {
             tracing::warn!("password hashing queue is saturated, shedding a request");
             return Err(ApiError::custom(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server_busy",
-                "сервер перегружен, попробуйте ещё раз",
+                "the server is overloaded, try again",
             ));
         }
     };
@@ -382,12 +384,12 @@ where
     })
 }
 
-/// Запрос к хранилищу — тоже в блокирующем пуле.
+/// A store query — also in the blocking pool.
 ///
-/// Соединение с SQLite одно и под мьютексом, а при занятой базе (пишет
-/// `justcallctl`) ожидание доходит до `BUSY_TIMEOUT`. На рабочем потоке
-/// рантайма такое ожидание останавливает не один запрос, а все соединения,
-/// которые этому потоку достались.
+/// There is one SQLite connection, behind a mutex, and on a busy database
+/// (`justcallctl` is writing) the wait reaches `BUSY_TIMEOUT`. On a runtime
+/// worker thread such a wait stalls not one request but every connection that
+/// thread happens to hold.
 async fn store_task<T, F>(app: &AppState, work: F) -> Result<T, ApiError>
 where
     F: FnOnce(&Store) -> T + Send + 'static,
@@ -404,21 +406,21 @@ where
 
 // ---------------------------------------------------------------------- /me
 
-/// Своя учётка: то, что человек про себя настраивает.
+/// One's own account: what a person configures about themselves.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeResponse {
     pub user_id: UserId,
     pub role: Role,
-    /// Свой номер. `null` — не задан, и тогда справочник пуст: добавить
-    /// такого абонента к себе некому.
+    /// One's own number. `null` means unset, and then the directory is empty:
+    /// nobody can add such a subscriber.
     pub phone: Option<Phone>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PhoneRequest {
-    /// `null` — снять номер.
+    /// `null` clears the number.
     pub phone: Option<String>,
 }
 
@@ -428,8 +430,8 @@ pub struct ContactRequest {
     pub phone: String,
 }
 
-/// Номер приходит строкой и проверяется здесь, а не в `Deserialize`: отказ
-/// разборщика ушёл бы мимо общего формата ошибок — 422 без `code`.
+/// The number arrives as a string and is validated here, not in `Deserialize`:
+/// a parser refusal would miss the common error format — a 422 with no `code`.
 fn phone(raw: &str) -> Result<Phone, ApiError> {
     Phone::new(raw).map_err(|msg| ApiError::BadRequest(format!("invalid phone: {msg}")))
 }
@@ -438,11 +440,11 @@ fn phone(raw: &str) -> Result<Phone, ApiError> {
 #[serde(rename_all = "camelCase")]
 pub struct ContactsResponse {
     pub count: usize,
-    /// Номера как их видит хозяин книжки — без всякого намёка на то, есть ли
-    /// за номером учётная запись. Иначе книжка стала бы способом проверять,
-    /// зарегистрирован ли человек.
+    /// The numbers as the owner of the address book sees them — with no hint of
+    /// whether a number has an account behind it. Otherwise the address book
+    /// would become a way to check whether a person is registered.
     pub contacts: Vec<Phone>,
-    /// Изменился ли список этим запросом: номер могли уже добавить раньше.
+    /// Whether this request changed the list: the number may have been added before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed: Option<bool>,
 }
@@ -452,13 +454,13 @@ async fn me(State(app): State<AppState>, headers: HeaderMap) -> Result<Json<MeRe
     profile(&app, me).await
 }
 
-/// Номер вписывается **на доверии**: ни SMS, ни звонка, ни кода. Занятый
-/// чужой учёткой номер — единственный отказ по существу.
+/// A number is written down **on trust**: no SMS, no call, no code. A number
+/// taken by another account is the only refusal on the merits.
 ///
-/// Отсюда и лимит: ответ «занят» или «принят» одинаково сообщает, есть ли
-/// у номера учётная запись, а значит эта ручка — готовый перебор абонентов
-/// сервиса. Считаются **все** попытки, включая удачные (см.
-/// [`PHONE_CHANGE_LIMIT`]).
+/// Hence the limit: an answer of "taken" or "accepted" tells equally well
+/// whether the number has an account, which makes this endpoint a ready-made way
+/// to enumerate the subscribers of the service. **Every** attempt counts, the
+/// successful ones included (see [`PHONE_CHANGE_LIMIT`]).
 async fn set_phone(
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -527,8 +529,8 @@ async fn remove_contact(
 #[serde(rename_all = "camelCase")]
 pub struct PushTokenRequest {
     pub token: String,
-    /// Откуда токен. По умолчанию `android`: другого клиента пока нет, и
-    /// заставлять его слать очевидное поле незачем.
+    /// Where the token came from. `android` by default: there is no other client
+    /// yet, and making it send an obvious field is pointless.
     #[serde(default = "default_platform")]
     pub platform: Platform,
 }
@@ -543,14 +545,14 @@ pub struct PushTokenRemoval {
     pub token: String,
 }
 
-/// §14: куда слать будильник, когда абонент офлайн.
+/// §14: where to send the wake-up when the subscriber is offline.
 ///
-/// Токен передаётся **в теле**, а не в пути или query — по той же причине, что
-/// и токен приглашения: в access-логах прокси ему делать нечего.
+/// The token travels **in the body**, not in the path or the query — for the same
+/// reason as an invite token: it has no business in proxy access logs.
 ///
-/// Ручка — то самое место, где приложение выбирает режим. Зарегистрировал
-/// токен — сервер будит пушем; не регистрировал (или снял) — остаётся прежний
-/// способ с постоянным WebSocket-соединением.
+/// This endpoint is where the app picks its mode. Registered a token — the server
+/// wakes it by push; never registered one (or removed it) — the old way stays,
+/// a permanent WebSocket connection.
 async fn set_push_token(
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -575,8 +577,8 @@ async fn set_push_token(
     })
     .await?
     .map_err(|err| match err {
-        // Учётку удалили между аутентификацией и записью — та же ситуация,
-        // что и в `profile`, и ответ тот же.
+        // The account was deleted between authentication and the write — the same
+        // situation as in `profile`, and the same answer.
         StoreError::NoSuchUser { .. } => AuthError::InvalidToken.into(),
         other => store_error(other),
     })?;
@@ -585,9 +587,9 @@ async fn set_push_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Снятие токена при выходе из учётной записи: с этого момента телефон
-/// перестают будить. Незнакомый токен — тоже успех: ручка идемпотентна, а
-/// «такого токена нет» не должно рассказывать, за кем он числится.
+/// Removing the token on sign-out: from that moment the phone is no longer woken.
+/// An unknown token is a success too: the endpoint is idempotent, and "no such
+/// token" must not reveal whose it was.
 async fn remove_push_token(
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -607,9 +609,9 @@ async fn remove_push_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Токен сервер не толкует — он предъявляет его FCM как есть. Проверяется
-/// только то, что это вообще похоже на токен: непустая печатная строка
-/// разумной длины. Всё остальное отсеет сам Google.
+/// The server does not interpret the token — it presents it to FCM as is. The
+/// only check is that it looks like a token at all: a non-empty printable string
+/// of a sane length. Google sifts out the rest.
 fn push_token(raw: &str) -> Result<String, ApiError> {
     let token = raw.trim();
     if token.is_empty() {
@@ -633,7 +635,7 @@ async fn profile(app: &AppState, me: Identity) -> Result<Json<MeResponse>, ApiEr
     let record = store_task(app, move |store| store.get(&user))
         .await?
         .map_err(store_error)?
-        // Учётку удалили между аутентификацией и этим запросом.
+        // The account was deleted between authentication and this request.
         .ok_or(AuthError::InvalidToken)?;
     Ok(Json(MeResponse {
         user_id: me.user,
@@ -664,12 +666,12 @@ fn phone_error(err: StoreError) -> ApiError {
         StoreError::PhoneTaken => ApiError::custom(
             S::CONFLICT,
             "phone_taken",
-            "этот номер уже привязан к другой учётной записи",
+            "this number is already bound to another account",
         ),
         StoreError::TooManyContacts { max } => ApiError::custom(
             S::CONFLICT,
             "too_many_contacts",
-            format!("в списке контактов не больше {max} номеров"),
+            format!("a contact list holds no more than {max} numbers"),
         ),
         other => store_error(other),
     }
@@ -677,7 +679,7 @@ fn phone_error(err: StoreError) -> ApiError {
 
 // ------------------------------------------------------------------- /users
 
-/// Кому можно позвонить. Доступно любому вошедшему.
+/// Who can be called. Available to anyone signed in.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectoryResponse {
@@ -689,23 +691,23 @@ pub struct DirectoryResponse {
 #[serde(rename_all = "camelCase")]
 pub struct Contact {
     pub user_id: UserId,
-    /// Номер абонента — тот самый, который лежит у меня в контактах. Он же
-    /// связывает строку справочника с записью в записной книжке.
+    /// The subscriber's number — the very one sitting in my contacts. It is also
+    /// what ties a directory row to an entry in the address book.
     pub phone: Phone,
-    /// Подключён прямо сейчас. Офлайн-абоненту `invite` вернёт `user_offline`.
+    /// Connected right now. For an offline subscriber `invite` returns `user_offline`.
     pub online: bool,
 }
 
-/// Справочник абонентов: только взаимные контакты — я добавил его номер,
-/// он добавил мой. Заблокированных нет, себя тоже.
+/// The subscriber directory: mutual contacts only — I added their number, they
+/// added mine. No blocked users, and not myself either.
 ///
-/// Занятости здесь нет и не будет. Иначе по двум одновременно занятым
-/// строкам видно, что эти двое разговаривают друг с другом, — а это ровно то,
-/// чего не должно быть видно. Занят абонент или нет, звонящий узнаёт только
-/// попыткой звонка: `error{busy}` в ответ на `invite`.
+/// Busy state is not here and never will be. Otherwise two rows busy at the same
+/// time would reveal that those two are talking to each other — precisely what
+/// must not be visible. Whether a subscriber is busy the caller learns only by
+/// trying to call: `error{busy}` in response to `invite`.
 ///
-/// Это **снимок**, а не подписка: сервер не рассылает изменения присутствия.
-/// Клиент обновляет список сам — при открытии экрана контактов и после
+/// This is a **snapshot**, not a subscription: the server does not broadcast
+/// presence changes. The client refreshes the list itself — when the contacts
 /// `error{user_offline}`/`error{busy}`.
 async fn directory(
     State(app): State<AppState>,
@@ -749,13 +751,13 @@ pub struct UsersResponse {
 #[serde(rename_all = "camelCase")]
 pub struct UserView {
     pub user_id: UserId,
-    /// `None` — пользователь подключён, но в хранилище его уже нет
-    /// (удалён после выдачи токена). Аномалия, которую видно.
+    /// `None` means the user is connected but no longer in the store (deleted
+    /// after the token was issued). An anomaly, and a visible one.
     pub role: Option<Role>,
     pub created_at: Option<u64>,
     pub disabled: bool,
-    /// Свой номер абонента. Виден только администратору — рядовому
-    /// пользователю чужие номера показывает лишь его собственный справочник.
+    /// The subscriber's own number. Visible to the administrator only — an
+    /// ordinary user sees other people's numbers only through their own directory.
     pub phone: Option<Phone>,
     pub online: bool,
     pub call_id: Option<CallId>,
@@ -775,11 +777,11 @@ pub struct CallView {
     pub caller: UserId,
     pub callee: UserId,
     pub status: CallStatus,
-    /// Unix-время `invite`, секунды.
+    /// The unix time of `invite`, seconds.
     pub started_at: u64,
-    /// С момента `invite`: дозвон плюс разговор.
+    /// Since `invite`: ringing plus conversation.
     pub age_ms: u64,
-    /// Только разговор; `null`, если медиа ещё не установлено.
+    /// The conversation only; `null` if media is not established yet.
     pub talk_ms: Option<u64>,
     pub caller_online: bool,
     pub callee_online: bool,
@@ -874,13 +876,13 @@ async fn admin(app: &AppState, headers: &HeaderMap) -> Result<Identity, ApiError
     Ok(identity)
 }
 
-// ------------------------------------------------------------ лимит на вход
+// ----------------------------------------------------------- sign-in limiting
 
-/// Сколько ключей держим под наблюдением одновременно.
+/// How many keys we keep under observation at once.
 const MAX_TRACKED_LOGINS: usize = 4096;
 
-/// Скользящее окно попыток на ключ: логин при входе, идентификатор
-/// приглашения при регистрации (§13), пользователь при смене номера.
+/// A sliding window of attempts per key: the login when signing in, the invite
+/// identifier when registering (§13), the user when changing a phone number.
 #[derive(Debug, Default)]
 pub struct AttemptLimiter {
     attempts: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -891,18 +893,18 @@ impl AttemptLimiter {
         Self::default()
     }
 
-    /// Попытка входа или регистрации: лимит и окно из §13.
+    /// A sign-in or registration attempt: limit and window from §13.
     fn allow(&self, key: &str) -> bool {
         self.allow_with(key, LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW)
     }
 
-    /// То же скользящее окно с собственными лимитом и окном: у смены номера
-    /// они другие — пять в час против десяти в минуту.
+    /// The same sliding window with a limit and window of its own: changing a
+    /// number has different ones — five an hour against ten a minute.
     fn allow_with(&self, key: &str, limit: usize, window_span: Duration) -> bool {
         let now = Instant::now();
         let mut attempts = self.attempts.lock().expect("login limiter mutex");
 
-        // Перебор несуществующих логинов не должен раздувать карту.
+        // Enumerating non-existent logins must not blow the map up.
         if attempts.len() >= MAX_TRACKED_LOGINS {
             attempts.retain(|_, window| {
                 window
@@ -911,15 +913,15 @@ impl AttemptLimiter {
             });
         }
         if attempts.len() >= MAX_TRACKED_LOGINS {
-            // Протухшего не осталось — значит, идёт поток по разным логинам.
-            // Вытесняем самые давние: у логина, который реально подбирают,
-            // попытки свежие, и его счётчик переживёт вытеснение.
+            // Nothing stale left — so a stream across many logins is under way.
+            // We evict the oldest: a login actually being brute-forced has fresh
+            // attempts, and its counter survives the eviction.
             let mut by_age: Vec<(String, Instant)> = attempts
                 .iter()
                 .filter_map(|(key, window)| window.back().map(|last| (key.clone(), *last)))
                 .collect();
             by_age.sort_by_key(|(_, last)| *last);
-            // Чистим до половины ёмкости, чтобы не делать это на каждый вход.
+            // We clear down to half the capacity so this is not done on every sign-in.
             for (key, _) in by_age.into_iter().take(MAX_TRACKED_LOGINS / 2) {
                 attempts.remove(&key);
             }
@@ -940,8 +942,8 @@ impl AttemptLimiter {
         true
     }
 
-    /// Удачный вход обнуляет счётчик: лимит бьёт по подбору, а не по человеку,
-    /// который вспомнил пароль с пятой попытки.
+    /// A successful sign-in resets the counter: the limit targets brute force, not
+    /// a person who remembered their password on the fifth try.
     fn reset(&self, key: &str) {
         self.attempts
             .lock()

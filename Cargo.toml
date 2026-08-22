@@ -7,8 +7,8 @@ edition = "2024"
 name = "justcall"
 path = "src/lib.rs"
 
-# Сервер и админская утилита делят lib: CLI переиспользует хранилище
-# пользователей и валидацию UserId, а не повторяет их.
+# The server and the admin tool share the lib: the CLI reuses the user store
+# and the UserId validation instead of restating them.
 [[bin]]
 name = "justcall"
 path = "src/main.rs"
@@ -43,9 +43,9 @@ ureq = { version = "3", features = ["json"] }
 [dev-dependencies]
 tokio-tungstenite = "0.29"
 
-# Неоптимизированный argon2 считает хеш сотни миллисекунд вместо десятков:
-# в отладочной сборке вход в систему становится ощутимо медленным, а тесты
-# упираются в собственные таймауты. На корректность не влияет.
+# Unoptimised argon2 spends hundreds of milliseconds per hash instead of tens:
+# a debug build makes signing in noticeably slow and the tests run into their
+# own timeouts. Correctness is unaffected.
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]

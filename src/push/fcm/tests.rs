@@ -3,9 +3,8 @@ use serde::Deserialize;
 
 use super::*;
 
-/// Выброшенный ключ, сгенерированный специально для этих тестов. Ничего не
-/// подписывает, кроме тестового утверждения, и никуда не отправляется:
-/// сеть в тестах не задействована вовсе.
+/// A throwaway key generated specifically for these tests. It signs nothing
+/// but a test assertion and goes nowhere: the tests touch no network at all.
 const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQC3b/FD3u9cKtVe
 pOmYx66ryjZxK31fXU2IMeah+3Btji4EcRv8F5Hz5YhSwjcetHb6BisEngD495hd
@@ -36,7 +35,7 @@ FVoO0N1dxprgOxJE09Ak6VIS+g==
 -----END PRIVATE KEY-----
 ";
 
-/// Открытая половина [`TEST_KEY`] — ею тест проверяет подпись.
+/// The public half of [`TEST_KEY`] — the test verifies the signature with it.
 const TEST_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----
 MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt2/xQ97vXCrVXqTpmMeu
 q8o2cSt9X11NiDHmoftwbY4uBHEb/BeR8+WIUsI3HrR2+gYrBJ4A+PeYXS4yMG07
@@ -62,6 +61,7 @@ fn push() -> FcmPush {
         project_id: "justcall-test".into(),
         client_email: "justcall@justcall-test.iam.gserviceaccount.com".into(),
         private_key: TEST_KEY.into(),
+        source_path: "firebase.json".into(),
     };
     FcmPush::new(&cfg, Arc::new(Store::in_memory().expect("in-memory store")))
         .expect("test key is a valid PEM")
@@ -73,10 +73,11 @@ fn a_broken_key_is_refused_at_startup() {
         project_id: "justcall-test".into(),
         client_email: "justcall@justcall-test.iam.gserviceaccount.com".into(),
         private_key: "-----BEGIN PRIVATE KEY-----\nnot a key\n-----END PRIVATE KEY-----\n".into(),
+        source_path: "firebase.json".into(),
     };
     assert!(
         FcmPush::new(&cfg, Arc::new(Store::in_memory().unwrap())).is_err(),
-        "испорченный ключ обязан ронять запуск, а не первый звонок"
+        "a broken key must fail the start, not the first call"
     );
 }
 
@@ -89,12 +90,12 @@ fn the_oauth_assertion_says_what_google_expects() {
     let header = jsonwebtoken::decode_header(&assertion).expect("valid header");
     assert_eq!(header.alg, Algorithm::RS256);
 
-    // Подпись проверяем настоящую: пара «ключ — алгоритм» легко разъезжается.
+    // The signature is verified for real: the key/algorithm pair drifts easily.
     let mut validation = Validation::new(Algorithm::RS256);
     validation.set_audience(&[TOKEN_URL]);
     validation.set_required_spec_claims(&["exp", "aud"]);
-    // Момент подписи задан константой, поэтому срок годности здесь заведомо
-    // в прошлом; сам `exp` проверяется ниже, явно.
+    // The signing moment is a constant, so the expiry here is firmly in the
+    // past; `exp` itself is checked below, explicitly.
     validation.validate_exp = false;
     let claims: Claims = decode(
         &assertion,
@@ -115,11 +116,11 @@ fn the_oauth_assertion_says_what_google_expects() {
 async fn waking_someone_without_devices_is_not_an_error() {
     let push = push();
     let user = UserId::new("alice").unwrap();
-    // Ни одного токена в базе — значит абонент выбрал постоянное соединение,
-    // и до сети дело не доходит вовсе.
+    // Not a single token in the database — the subscriber chose a permanent
+    // connection, and it never gets as far as the network.
     push.wake(&user, CallId::new_v4(), &user)
         .await
-        .expect("нечего будить — не повод для ошибки");
+        .expect("nothing to wake is not an error");
 }
 
 #[test]
@@ -128,5 +129,5 @@ fn a_long_error_body_is_cut_for_the_log() {
     assert_eq!(short, "UNREGISTERED");
 
     let long = excerpt(&"x".repeat(ERROR_EXCERPT * 2));
-    assert_eq!(long.chars().count(), ERROR_EXCERPT + 1, "плюс многоточие");
+    assert_eq!(long.chars().count(), ERROR_EXCERPT + 1, "plus the ellipsis");
 }

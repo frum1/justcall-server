@@ -1,13 +1,14 @@
-//! §14: будильник через Firebase Cloud Messaging (HTTP v1).
+//! §14: the wake-up call through Firebase Cloud Messaging (HTTP v1).
 //!
-//! Готового «токена FCM» не существует: v1 принимает только OAuth-токен
-//! Google, живущий час. Поэтому в `.env` лежит сервисный аккаунт, а сервер сам
-//! подписывает им JWT, меняет его на access-токен и держит в памяти до
-//! истечения срока. Ни ключ, ни access-токен в логи не попадают.
+//! There is no ready-made "FCM token": v1 accepts only a Google OAuth token,
+//! which lives for an hour. So the service account is read from `firebase.json`
+//! (see [`crate::config::FcmConfig`]) and the server signs a JWT with it, trades
+//! that for an access token and keeps it in memory until it expires. Neither the
+//! key nor the access token ever reaches the logs.
 //!
-//! Весь HTTP здесь синхронный (`ureq`, как в `justcallctl`), поэтому каждый
-//! запрос уходит в блокирующий пул: на рабочем потоке рантайма ожидание
-//! ответа от Google останавливало бы чужие звонки.
+//! All HTTP here is synchronous (`ureq`, as in `justcallctl`), so every request
+//! goes to the blocking pool: on a runtime worker thread, waiting for Google
+//! would stall other people's calls.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,22 +28,22 @@ const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const SCOPE: &str = "https://www.googleapis.com/auth/firebase.messaging";
 const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
-/// Срок жизни подписанного нами JWT. Час — потолок, который принимает Google.
+/// The lifetime of the JWT we sign. An hour is the ceiling Google accepts.
 const ASSERTION_TTL_SECS: u64 = 3600;
 
-/// Сколько FCM держит сообщение, если телефон недоступен. Будильник, опоздавший
-/// на минуту, уже никого не зовёт — он только зря будит экран.
+/// How long FCM holds a message while the phone is unreachable. A wake-up a
+/// minute late calls nobody — it only lights up the screen for nothing.
 const MESSAGE_TTL: &str = "45s";
 
-/// Сколько символов чужого ответа попадает в лог. Полный текст ошибки Google
-/// бывает многострочным, а разобраться хватает и начала.
+/// How much of someone else's response goes into the log. Google's full error
+/// text can span many lines, and the beginning is enough to make sense of it.
 const ERROR_EXCERPT: usize = 300;
 
 pub struct FcmPush {
     project_id: String,
     client_email: String,
-    /// Разобранный ключ сервисного аккаунта. `EncodingKey` не отдаёт своё
-    /// содержимое обратно и не умеет `Debug` — ровно то, что нужно секрету.
+    /// The parsed service account key. `EncodingKey` never gives its contents
+    /// back and has no `Debug` — exactly what a secret needs.
     key: EncodingKey,
     users: Arc<Store>,
     agent: ureq::Agent,
@@ -52,25 +53,26 @@ pub struct FcmPush {
 #[derive(Clone)]
 struct Cached {
     token: String,
-    /// Момент, начиная с которого токен считается негодным (с запасом
-    /// [`OAUTH_TOKEN_SLACK`]).
+    /// The moment from which the token counts as unusable (with
+    /// [`OAUTH_TOKEN_SLACK`] to spare).
     expires: Instant,
 }
 
 impl FcmPush {
-    /// Ключ разбирается здесь, при старте сервера: испорченный PEM должен
-    /// ронять запуск с внятным сообщением, а не всплывать первым же
-    /// несостоявшимся звонком.
+    /// The key is parsed here, at server start: a broken PEM has to fail the
+    /// start with a clear message instead of surfacing on the first call that
+    /// never happens.
     pub fn new(cfg: &FcmConfig, users: Arc<Store>) -> Result<FcmPush, PushError> {
         let key = EncodingKey::from_rsa_pem(cfg.private_key.as_bytes()).map_err(|err| {
             PushError(format!(
-                "FCM_PRIVATE_KEY не разбирается как PEM закрытого ключа RSA: {err}"
+                "{}: private_key does not parse as an RSA private key PEM: {err}",
+                cfg.source_path
             ))
         })?;
 
-        // Ошибки HTTP разбираем сами: `ureq` по умолчанию превращает 4xx в
-        // `Error::StatusCode` и выбрасывает тело, а в теле как раз и написано,
-        // что токен устройства протух.
+        // We handle HTTP errors ourselves: by default `ureq` turns 4xx into
+        // `Error::StatusCode` and throws the body away — and the body is exactly
+        // where it says the device token has gone stale.
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(FCM_HTTP_TIMEOUT))
             .http_status_as_error(false)
@@ -87,9 +89,9 @@ impl FcmPush {
         })
     }
 
-    /// Действующий access-токен. `stale` — тот, который только что отвергли:
-    /// если в кеше уже лежит другой, значит его успел обновить кто-то ещё, и
-    /// второй раз ходить к Google незачем.
+    /// A valid access token. `stale` is the one just rejected: if the cache
+    /// already holds a different one, somebody else refreshed it already and
+    /// there is no point going to Google a second time.
     async fn access_token(&self, stale: Option<&str>) -> Result<String, PushError> {
         let mut cached = self.access.lock().await;
 
@@ -101,14 +103,14 @@ impl FcmPush {
             }
         }
 
-        // Мьютекс держится через обмен намеренно: десяток одновременных
-        // звонков не должен превращаться в десяток запросов к Google.
+        // The mutex is held across the exchange on purpose: a dozen simultaneous
+        // calls must not turn into a dozen requests to Google.
         let fresh = self.mint().await?;
         *cached = Some(fresh.clone());
         Ok(fresh.token)
     }
 
-    /// Подписать JWT и обменять его на access-токен.
+    /// Sign a JWT and trade it for an access token.
     async fn mint(&self) -> Result<Cached, PushError> {
         let assertion = self.assertion(now_unix())?;
         let agent = self.agent.clone();
@@ -126,15 +128,15 @@ impl FcmPush {
             let body = response.body_mut();
             if status != 200 {
                 let text = body.read_to_string().unwrap_or_default();
-                // Тело ответа Google не содержит наших секретов — только
-                // описание, чем ему не угодил сервисный аккаунт.
+                // Google's response body holds none of our secrets — only a
+                // description of what it disliked about the service account.
                 return Err(PushError(format!(
                     "{TOKEN_URL}: HTTP {status}: {}",
                     excerpt(&text)
                 )));
             }
             body.read_json::<Granted>()
-                .map_err(|err| PushError(format!("не разобрать ответ {TOKEN_URL}: {err}")))
+                .map_err(|err| PushError(format!("cannot parse the {TOKEN_URL} response: {err}")))
         })
         .await
         .map_err(|err| PushError(format!("oauth task failed: {err}")))??;
@@ -150,8 +152,8 @@ impl FcmPush {
         })
     }
 
-    /// Утверждение для jwt-bearer: им сервер доказывает Google, что он и есть
-    /// сервисный аккаунт. Вынесено отдельно ради теста — сеть здесь не нужна.
+    /// The jwt-bearer assertion: with it the server proves to Google that it is
+    /// the service account. Split out for the test — no network needed here.
     fn assertion(&self, now: u64) -> Result<String, PushError> {
         let claims = Assertion {
             iss: &self.client_email,
@@ -161,10 +163,10 @@ impl FcmPush {
             exp: now + ASSERTION_TTL_SECS,
         };
         encode(&Header::new(Algorithm::RS256), &claims, &self.key)
-            .map_err(|err| PushError(format!("не подписать утверждение для OAuth: {err}")))
+            .map_err(|err| PushError(format!("cannot sign the OAuth assertion: {err}")))
     }
 
-    /// Одно сообщение одному устройству.
+    /// One message to one device.
     async fn deliver(
         &self,
         access: &str,
@@ -176,8 +178,8 @@ impl FcmPush {
             "https://fcm.googleapis.com/v1/projects/{}/messages:send",
             self.project_id
         );
-        // Только `data`, без `notification`: входящий звонок рисует само
-        // приложение (полноэкранный вызов), а не системная шторка.
+        // `data` only, no `notification`: an incoming call is drawn by the app
+        // itself (a full-screen intent), not by the system tray.
         let message = serde_json::json!({
             "message": {
                 "token": device,
@@ -207,9 +209,9 @@ impl FcmPush {
 
             let text = response.body_mut().read_to_string().unwrap_or_default();
             match status {
-                // Токен устройства протух: приложение снесли, переустановили
-                // или FCM выдал ему новый. Такой токен только зря занимает
-                // место — забываем.
+                // The device token is stale: the app was removed, reinstalled or
+                // FCM issued it a new one. Such a token only takes up space —
+                // forget it.
                 404 => Ok(Delivery::Gone),
                 400 if text.contains("INVALID_ARGUMENT") => Ok(Delivery::Gone),
                 401 | 403 => Ok(Delivery::Unauthorized),
@@ -243,7 +245,7 @@ impl PushSender for FcmPush {
     async fn wake(&self, user: &UserId, call_id: CallId, from: &UserId) -> Result<(), PushError> {
         let devices = self.tokens(user).await?;
         if devices.is_empty() {
-            // Штатный случай: абонент выбрал режим постоянного соединения.
+            // The normal case: the subscriber chose the always-connected mode.
             tracing::debug!(%user, %call_id, "no push tokens, nothing to wake");
             return Ok(());
         }
@@ -254,9 +256,9 @@ impl PushSender for FcmPush {
         for device in devices {
             let mut outcome = self.deliver(&access, &device, call_id, from).await;
 
-            // Токен Google мог протухнуть раньше срока (например, ключ
-            // отозвали и выдали заново). Одна попытка обновиться — и хватит:
-            // второй отказ означает, что дело не в сроке.
+            // The Google token may have gone stale early (the key could have been
+            // revoked and reissued). One refresh attempt is enough: a second
+            // refusal means expiry is not the problem.
             if let Ok(Delivery::Unauthorized) = outcome {
                 tracing::info!("FCM rejected the access token, minting a new one");
                 access = self.access_token(Some(&access)).await?;
@@ -272,8 +274,8 @@ impl PushSender for FcmPush {
                 Ok(Delivery::Unauthorized) => {
                     return Err(PushError("FCM rejected the access token twice".into()));
                 }
-                // Одно упавшее устройство не повод бросать остальные: у
-                // человека может быть и телефон, и планшет.
+                // One failed device is no reason to drop the rest: a person may
+                // well have both a phone and a tablet.
                 Err(err) => tracing::warn!(%user, %err, "push to a device failed"),
             }
         }
@@ -286,13 +288,13 @@ impl PushSender for FcmPush {
     }
 }
 
-/// Чем кончилась отправка на одно устройство.
+/// How sending to a single device ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Delivery {
     Sent,
-    /// Токен устройства больше не действует — его нужно забыть.
+    /// The device token is no longer valid — it has to be forgotten.
     Gone,
-    /// Отвергнут наш access-токен, а не токен устройства.
+    /// Our access token was rejected, not the device token.
     Unauthorized,
 }
 
@@ -311,7 +313,7 @@ struct Granted {
     expires_in: u64,
 }
 
-/// Начало чужого текста для лога: ответ Google бывает на десяток строк.
+/// The head of someone else's text for the log: Google answers in ten lines.
 fn excerpt(text: &str) -> String {
     let text = text.trim();
     match text.char_indices().nth(ERROR_EXCERPT) {

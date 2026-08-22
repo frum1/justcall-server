@@ -79,7 +79,7 @@ fn candidate_round_trips_unknown_fields() {
 
 #[test]
 fn end_of_candidates_is_representable() {
-    // Некоторые клиенты шлют пустую строку как признак конца сбора.
+    // Some clients send an empty string to mark the end of gathering.
     let msg = parse(json!({
         "type":"candidate","callId":ID,
         "candidate":{"candidate":"","sdpMid":null,"sdpMLineIndex":null}
@@ -96,11 +96,11 @@ fn rejects_garbage() {
     assert!(serde_json::from_str::<ClientMsg>("not json").is_err());
     assert!(serde_json::from_value::<ClientMsg>(json!({"type":"teleport"})).is_err());
     assert!(serde_json::from_value::<ClientMsg>(json!({"type":"ringing"})).is_err());
-    // callId должен быть UUID
+    // callId has to be a UUID
     assert!(
         serde_json::from_value::<ClientMsg>(json!({"type":"ringing","callId":"nope"})).is_err()
     );
-    // невалидный UserId отсекается на разборе
+    // an invalid UserId is rejected while parsing
     assert!(
         serde_json::from_value::<ClientMsg>(
             json!({"type":"invite","callId":ID,"to":"BOB","sdp":"v=0"})
@@ -114,7 +114,7 @@ fn ready_shape_matches_spec() {
     let msg = ServerMsg::Ready {
         user_id: UserId::new("alice").unwrap(),
         turn: TurnCreds {
-            urls: vec!["turns:call.example.com:443?transport=tcp".into()],
+            urls: vec!["turn:call.example.com:3478?transport=tcp".into()],
             username: "1786000000:alice".into(),
             credential: "Y3JlZA==".into(),
             ttl_secs: 21600,
@@ -127,7 +127,7 @@ fn ready_shape_matches_spec() {
             "type": "ready",
             "userId": "alice",
             "turn": {
-                "urls": ["turns:call.example.com:443?transport=tcp"],
+                "urls": ["turn:call.example.com:3478?transport=tcp"],
                 "username": "1786000000:alice",
                 "credential": "Y3JlZA==",
                 "ttlSecs": 21600

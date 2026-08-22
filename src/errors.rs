@@ -5,15 +5,13 @@ use serde_json::json;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("{key} is not set")]
-    Missing { key: &'static str },
     #[error("{key} is invalid: {msg}")]
     Invalid { key: &'static str, msg: String },
 }
 
-/// Ошибки аутентификации и авторизации. Наружу они схлопываются до трёх
-/// HTTP-кодов: причина неудачи клиенту не сообщается, иначе по ответам можно
-/// перебирать логины.
+/// Authentication and authorisation errors. On the way out they collapse into
+/// three HTTP codes: the client is never told why it failed, otherwise the
+/// responses could be used to enumerate logins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
     #[error("missing credentials")]
@@ -53,13 +51,13 @@ impl AuthError {
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
-        // `token_expired` отделён от `unauthorized` намеренно: клиенту нужно
-        // знать, что достаточно обновить токен, а не спрашивать пароль заново.
+        // `token_expired` is kept apart from `unauthorized` on purpose: the
+        // client needs to know a refresh is enough, with no password re-prompt.
         api_error(self.status(), self.code(), self.to_string())
     }
 }
 
-/// Ошибки HTTP-API поверх аутентификации.
+/// HTTP API errors on top of the authentication ones.
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error(transparent)]
@@ -70,8 +68,8 @@ pub enum ApiError {
     RateLimited,
     #[error("internal error")]
     Internal,
-    /// Ответ с собственным кодом: приглашения различают «нет такого»,
-    /// «использовано», «отозвано» и «истекло», и клиенту это нужно различать.
+    /// A response with a code of its own: invites tell "no such thing",
+    /// "used", "revoked" and "expired" apart, and the client needs that too.
     #[error("{message}")]
     Custom {
         status: u16,

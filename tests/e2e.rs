@@ -1,5 +1,5 @@
-//! Сценарии приёмки (§16) поверх настоящего процесса сервера и настоящих
-//! WebSocket-соединений. Медиа здесь нет — проверяется только сигналинг.
+//! Acceptance scenarios (§16) over a real server process and real WebSocket
+//! connections. There is no media here — only the signalling is checked.
 
 use std::collections::HashMap;
 use std::net::TcpListener;
@@ -19,23 +19,23 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(5);
-/// Пауза, за которую «ничего не пришло» становится достоверным утверждением.
+/// The pause that makes "nothing arrived" a trustworthy statement.
 const QUIET: Duration = Duration::from_millis(250);
-/// Общий пароль тестовых учёток.
+/// The shared password of the test accounts.
 const PASSWORD: &str = "test-password-1234";
 
-// ------------------------------------------------------------------ сервер
+// ------------------------------------------------------------------- server
 
 struct Server {
     child: Child,
     port: u16,
     users_db: PathBuf,
-    /// argon2 считается медленно, поэтому токен на логин берётся один раз.
+    /// argon2 is slow, so a token per login is fetched exactly once.
     tokens: Mutex<HashMap<String, String>>,
 }
 
 impl Server {
-    /// Таймауты укорочены, чтобы сценарии с ожиданием проходили за секунды.
+    /// The timeouts are shortened so that waiting scenarios finish in seconds.
     async fn start() -> Server {
         let port = free_port();
         let users_db = seed_users(port);
@@ -49,11 +49,11 @@ impl Server {
         .await
     }
 
-    /// `secrets = false` — сервер запускается без `JWT_SECRET`/`TURN_SECRET`
-    /// и должен сгенерировать их сам; `cwd` тогда обязан быть временным,
-    /// иначе тест допишет секреты в рабочий `.env` разработчика.
+    /// `secrets = false` starts the server without `JWT_SECRET`/`TURN_SECRET`,
+    /// so it has to generate them itself; `cwd` then has to be temporary, or the
+    /// test would append secrets to the developer's working `.env`.
     ///
-    /// `extra` перекрывает окружение — так проверяются флаги вроде `DEBUG_UI`.
+    /// `extra` overrides the environment — that is how flags like `DEBUG_UI` are tested.
     async fn start_with(
         port: u16,
         users_db: PathBuf,
@@ -77,10 +77,10 @@ impl Server {
             .env("USERS_DB", &users_db)
             .env("JWT_TTL_SECS", "3600")
             .env("MAX_MSG_BYTES", "65536")
-            .env("PUBLIC_URL", format!("http://127.0.0.1:{port}"))
+            .env("DOMAIN", format!("http://127.0.0.1:{port}"))
             .env("RUST_LOG", "warn")
-            // Переменные окружения перекрывают .env: dotenvy не затирает уже
-            // выставленное, так что настройки разработчика тестам не мешают.
+            // Environment variables win over .env: dotenvy does not overwrite what
+            // is already set, so the developer's settings do not disturb the tests.
             .current_dir(cwd)
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
@@ -90,7 +90,7 @@ impl Server {
                 .env("TURN_SECRET", "test-secret")
                 .env("JWT_SECRET", "e2e-secret-key-of-sufficient-length");
         } else {
-            // Наследование от `cargo test` испортило бы весь смысл проверки.
+            // Inheriting from `cargo test` would defeat the whole point of the check.
             command.env_remove("TURN_SECRET").env_remove("JWT_SECRET");
         }
         for (key, value) in extra {
@@ -139,7 +139,7 @@ impl Server {
 
     // --- HTTP
 
-    /// Свой мини-клиент: тащить ради четырёх запросов настоящий — перебор.
+    /// A tiny client of our own: pulling in a real one for four requests is overkill.
     async fn request(
         &self,
         method: &str,
@@ -158,7 +158,7 @@ impl Server {
         (status, json)
     }
 
-    /// Ответ целиком, вместе с заголовками.
+    /// The whole response, headers included.
     async fn raw_request(
         &self,
         method: &str,
@@ -201,13 +201,13 @@ impl Server {
         .await
     }
 
-    /// JWT тестового пользователя; кешируется, argon2 быстрым не бывает.
+    /// The JWT of a test user; cached, argon2 is never fast.
     async fn token(&self, login: &str) -> String {
         if let Some(token) = self.tokens.lock().await.get(login) {
             return token.clone();
         }
         let (status, body) = self.login(login, PASSWORD).await;
-        assert_eq!(status, 200, "не удалось войти как {login}: {body}");
+        assert_eq!(status, 200, "could not sign in as {login}: {body}");
         let token = body["token"].as_str().expect("token").to_owned();
         self.tokens
             .lock()
@@ -221,17 +221,17 @@ impl Server {
         self.request("GET", path, Some(&token), None).await
     }
 
-    /// Сколько звонков живёт прямо сейчас.
+    /// How many calls are alive right now.
     ///
-    /// Через `/admin/calls`, а не через `/healthz`: счётчиков в открытой ручке
-    /// больше нет — по «звонков: 1» видно, что кто-то разговаривает.
+    /// Through `/admin/calls`, not `/healthz`: the open endpoint has no counters
+    /// any more — "calls: 1" would reveal that somebody is talking.
     async fn live_calls(&self) -> u64 {
         let (status, body) = self.get_as("/admin/calls", "root").await;
         assert_eq!(status, 200, "{body}");
         body["count"].as_u64().expect("count")
     }
 
-    /// Сколько пользователей подключено.
+    /// How many users are connected.
     async fn online_users(&self) -> u64 {
         let (status, body) = self.get_as("/admin/users", "root").await;
         assert_eq!(status, 200, "{body}");
@@ -245,8 +245,8 @@ impl Server {
         self.connect_with_token(&token).await
     }
 
-    /// Боевой путь: токен в заголовке. `?token=` живёт только под `DEBUG_UI`
-    /// и проверяется отдельно — см. `query_token_needs_debug_ui`.
+    /// The production path: the token in a header. `?token=` exists only under
+    /// `DEBUG_UI` and is tested separately — see `query_token_needs_debug_ui`.
     async fn connect_with_token(&self, token: &str) -> Client {
         self.connect_with_header(token)
             .await
@@ -265,7 +265,7 @@ impl Server {
         }
     }
 
-    /// Подключение с токеном в query-строке — так делает отладочная страница.
+    /// Connecting with the token in the query string — what the debug page does.
     async fn connect_with_query(&self, token: &str) -> Result<Client, String> {
         let url = format!("ws://127.0.0.1:{}/ws?token={token}", self.port);
         match connect_async(url).await {
@@ -287,7 +287,7 @@ impl Drop for Server {
     }
 }
 
-// -------------------------------------------------- первый запуск на пустом месте
+// ------------------------------------------------------ first start from scratch
 
 #[tokio::test]
 async fn a_missing_database_is_created_on_startup() {
@@ -304,15 +304,15 @@ async fn a_missing_database_is_created_on_startup() {
     )
     .await;
     assert_eq!(server.health().await["status"], json!("ok"));
-    assert!(users_db.exists(), "хранилище должно быть создано само");
+    assert!(users_db.exists(), "the store has to be created on its own");
 
-    // Пользователей нет — вход невозможен, но это штатный отказ, не падение.
+    // No users — signing in is impossible, but that is a normal refusal, not a crash.
     let (status, body) = server.login("alice", PASSWORD).await;
     assert_eq!(status, 401, "{body}");
 
-    // Так пользователя заводит justcallctl: сервер подхватывает его без
-    // перезапуска, потому что следит за файлом.
-    let store = Store::open(&users_db).expect("созданная база читается");
+    // This is how justcallctl creates a user: the server picks it up without a
+    // restart, because it watches the file.
+    let store = Store::open(&users_db).expect("the created database can be read");
     assert!(store.is_empty().unwrap());
     store
         .add(UserId::new("alice").unwrap(), PASSWORD, Role::User)
@@ -322,46 +322,46 @@ async fn a_missing_database_is_created_on_startup() {
     assert_eq!(alice.expect("ready").await["userId"], json!("alice"));
 }
 
-// -------------------------------------------------- первый запуск без секретов
+// ---------------------------------------------------- first start with no secrets
 
 #[tokio::test]
 async fn missing_secrets_are_generated_and_survive_a_restart() {
     let port = free_port();
     let users_db = seed_users(port);
-    // Каталог обязан быть ВНЕ дерева проекта: dotenvy ищет .env вверх по
-    // дереву, и из target/tmp он нашёл бы .env самого репозитория — тест
-    // молча дописал бы секреты в рабочий файл разработчика.
+    // The directory has to be OUTSIDE the project tree: dotenvy looks for .env up
+    // the tree, and from target/tmp it would find the repository's own .env — the
+    // test would silently append secrets to the developer's working file.
     let dir = std::env::temp_dir().join(format!("justcall-firstrun-{port}"));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("рабочий каталог");
+    std::fs::create_dir_all(&dir).expect("working directory");
     let env_file = dir.join(".env");
 
-    // Ни JWT_SECRET, ни TURN_SECRET — сервер обязан подняться сам.
+    // Neither JWT_SECRET nor TURN_SECRET — the server has to come up on its own.
     let server = Server::start_with(port, users_db.clone(), &dir, false, &[]).await;
     let token = server.token("alice").await;
 
-    let written = std::fs::read_to_string(&env_file).expect(".env создан");
+    let written = std::fs::read_to_string(&env_file).expect(".env was created");
     let jwt = written
         .lines()
         .find_map(|l| l.strip_prefix("JWT_SECRET="))
-        .expect("JWT_SECRET записан");
+        .expect("JWT_SECRET was written");
     let turn = written
         .lines()
         .find_map(|l| l.strip_prefix("TURN_SECRET="))
-        .expect("TURN_SECRET записан");
-    assert!(jwt.len() >= 32, "слишком короткий ключ: {}", jwt.len());
-    assert_ne!(jwt, turn, "секреты обязаны быть независимыми");
+        .expect("TURN_SECRET was written");
+    assert!(jwt.len() >= 32, "the key is too short: {}", jwt.len());
+    assert_ne!(jwt, turn, "the secrets have to be independent");
 
-    // Креды coturn считаются уже сгенерированным секретом.
+    // The coturn credentials are computed from the freshly generated secret.
     let mut alice = server.connect_with_token(&token).await;
     let ready = alice.expect("ready").await;
     assert!(!ready["turn"]["credential"].as_str().unwrap().is_empty());
     drop(alice);
     drop(server);
 
-    // Перезапуск в том же каталоге: ключ подписи взялся из .env, а значит
-    // выданный до перезапуска токен остался действительным.
-    // (Хранилище пересоздаём: его удалил Drop предыдущего сервера.)
+    // A restart in the same directory: the signing key came from .env, so a token
+    // issued before the restart is still valid.
+    // (We recreate the store: the previous server's Drop removed it.)
     let restarted = Server::start_with(port, seed_users(port), &dir, false, &[]).await;
     let mut alice = restarted.connect_with_token(&token).await;
     assert_eq!(alice.expect("ready").await["userId"], json!("alice"));
@@ -370,45 +370,45 @@ async fn missing_secrets_are_generated_and_survive_a_restart() {
     assert_eq!(
         after.matches("JWT_SECRET=").count(),
         1,
-        "второй запуск не должен дописывать секрет заново"
+        "a second start must not append the secret again"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// -------------------------------------------------- битый .env не проходит молча
+// ------------------------------------------------ a broken .env is not swallowed
 
-/// Значение с пробелом без кавычек обрывает разбор `.env` у dotenvy на этой
-/// строке — все переменные дальше по файлу тихо остаются умолчаниями. Раньше
-/// главная функция глотала эту ошибку и поднимала сервер как ни в чём не
-/// бывало; теперь — отказывает, а не отдаёт `null` там, где должно быть имя
-/// сервера.
+/// A value with a space and no quotes stops dotenvy's `.env` parsing on that
+/// line — every variable further down the file quietly stays at its default. The
+/// main function used to swallow that error and bring the server up as if nothing
+/// had happened; now it refuses instead of serving `null` where the server name
+/// belongs.
 #[tokio::test]
 async fn a_malformed_env_file_refuses_to_start() {
     let dir = std::env::temp_dir().join(format!("justcall-badenv-{}", free_port()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("рабочий каталог");
+    std::fs::create_dir_all(&dir).expect("working directory");
     std::fs::write(
         dir.join(".env"),
-        "DISPLAY_NAME=Тестовый сервер\nADMIN_DISPLAY_NAME=frum\n",
+        "DISPLAY_NAME=Test server\nADMIN_DISPLAY_NAME=frum\n",
     )
-    .expect(".env написан");
+    .expect(".env was written");
 
     let output = Command::new(env!("CARGO_BIN_EXE_justcall"))
         .current_dir(&dir)
         .env_remove("TURN_SECRET")
         .env_remove("JWT_SECRET")
         .output()
-        .expect("процесс запускается и завершается");
+        .expect("the process starts and exits");
 
     assert!(
         !output.status.success(),
-        "сервер с битым .env обязан отказать, а не подняться на умолчаниях"
+        "a server with a broken .env has to refuse, not come up on defaults"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("LineParse") || stderr.contains(".env"),
-        "сообщение должно указывать на .env: {stderr}"
+        "the message has to point at .env: {stderr}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -422,7 +422,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Хранилище на свой экземпляр сервера: тесты идут параллельно и правят его.
+/// A store per server instance: the tests run in parallel and modify it.
 fn seed_users(port: u16) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("users-{port}.db"));
     for suffix in ["", "-wal", "-shm"] {
@@ -441,8 +441,8 @@ fn seed_users(port: u16) -> PathBuf {
         .add(UserId::new("root").unwrap(), PASSWORD, Role::Admin)
         .expect("add admin");
 
-    // Все знакомы со всеми: видимость взаимная, и без записных книжек
-    // сценарии звонков не начинались бы вовсе.
+    // Everybody knows everybody: visibility is mutual, and without address books
+    // the call scenarios would never start.
     for login in SEEDED {
         store
             .set_phone(&UserId::new(*login).unwrap(), Some(&seeded_phone(login)))
@@ -458,19 +458,19 @@ fn seed_users(port: u16) -> PathBuf {
     path
 }
 
-/// Учётки, заводимые в каждой базе. Порядок важен только для номеров.
+/// The accounts created in every database. The order only matters for the numbers.
 const SEEDED: &[&str] = &["alice", "bob", "carol", "root"];
 
-/// Номер тестовой учётки: `7900000001` у первой, и так по списку.
+/// The number of a test account: `7900000001` for the first, and so on down the list.
 fn seeded_phone(login: &str) -> Phone {
     let n = SEEDED
         .iter()
         .position(|p| *p == login)
-        .expect("учётка из списка");
+        .expect("an account from the list");
     Phone::new(&format!("790000000{}", n + 1)).expect("valid phone")
 }
 
-// ------------------------------------------------------------------ клиент
+// ------------------------------------------------------------------- client
 
 struct Client {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -491,7 +491,7 @@ impl Client {
             .expect("send");
     }
 
-    /// Следующее прикладное сообщение (ping/pong прозрачны).
+    /// The next application message (ping/pong are transparent).
     async fn recv(&mut self) -> Value {
         match tokio::time::timeout(RECV_TIMEOUT, self.next_text()).await {
             Ok(Some(v)) => v,
@@ -506,7 +506,7 @@ impl Client {
         msg
     }
 
-    /// Убеждается, что за [`QUIET`] ничего не пришло.
+    /// Makes sure nothing arrived within [`QUIET`].
     async fn expect_silence(&mut self) {
         if let Ok(msg) = tokio::time::timeout(QUIET, self.next_text()).await {
             panic!("expected silence, got {msg:?}");
@@ -526,7 +526,7 @@ impl Client {
         None
     }
 
-    /// Ждёт закрытия сокета сервером; возвращает код из Close-кадра.
+    /// Waits for the server to close the socket; returns the code from the Close frame.
     async fn expect_closed(&mut self) -> Option<u16> {
         let closed = tokio::time::timeout(RECV_TIMEOUT, async {
             while let Some(frame) = self.ws.next().await {
@@ -547,7 +547,7 @@ fn call_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Alice и Bob подключены, `ready` уже вычитан.
+/// Alice and Bob are connected, `ready` has already been read.
 async fn pair(server: &Server) -> (Client, Client) {
     let mut alice = server.connect("alice").await;
     let mut bob = server.connect("bob").await;
@@ -568,7 +568,7 @@ async fn invite(alice: &mut Client, bob: &mut Client, to: &str) -> String {
     id
 }
 
-// ------------------------------------------------------------------ сценарии
+// ---------------------------------------------------------------- scenarios
 
 #[tokio::test]
 async fn ready_carries_turn_credentials() {
@@ -590,8 +590,31 @@ async fn ready_carries_turn_credentials() {
     assert!(expiry.parse::<u64>().unwrap() > 0);
     assert!(!turn["credential"].as_str().unwrap().is_empty());
 
-    // Секрет не утекает наружу ни в каком виде.
+    // The secret does not leak outside in any form.
     assert!(!ready.to_string().contains("test-secret"));
+}
+
+/// `TURN_URLS` may be left unset entirely: by default the relay is looked for on
+/// the same host as the server — exactly where docker-compose puts it. An empty
+/// value of the variable is the same as an unset one (§3).
+#[tokio::test]
+async fn turn_urls_default_to_the_server_host() {
+    let port = free_port();
+    let server = Server::start_with(
+        port,
+        seed_users(port),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        true,
+        &[("TURN_URLS", "")],
+    )
+    .await;
+    let mut alice = server.connect("alice").await;
+
+    let ready = alice.expect("ready").await;
+    assert_eq!(
+        ready["turn"]["urls"],
+        json!(["turn:127.0.0.1:3478", "turn:127.0.0.1:3478?transport=tcp"])
+    );
 }
 
 #[tokio::test]
@@ -607,7 +630,7 @@ async fn auth_via_header_and_rejection_of_bad_tokens() {
     };
     assert!(err.contains("401"), "expected HTTP 401, got {err}");
 
-    // Токен, подписанный другим ключом, ничем не лучше мусора.
+    // A token signed with another key is no better than garbage.
     let forged = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSIsInJvbGUiOiJhZG1pbiIsImlhdCI6MSwiZXhwIjo0MTAyNDQ0ODAwfQ.\
                   0000000000000000000000000000000000000000000";
     let Err(err) = server.connect_with_header(forged).await else {
@@ -625,7 +648,7 @@ async fn login_issues_a_working_token() {
     assert_eq!(body["userId"], json!("alice"));
     assert_eq!(body["role"], json!("user"));
     assert_eq!(body["expiresIn"], json!(3600));
-    // Пароль не возвращается ни в каком виде.
+    // The password is not returned in any form.
     assert!(!body.to_string().contains(PASSWORD));
 
     let mut alice = server
@@ -642,12 +665,12 @@ async fn login_refuses_wrong_credentials_without_leaking_anything() {
     assert_eq!(status, 401);
     assert_eq!(body["code"], json!("unauthorized"));
 
-    // Несуществующий логин отвечает ровно тем же — перечислить учётки нельзя.
+    // A non-existent login answers exactly the same — accounts cannot be enumerated.
     let (status, unknown) = server.login("nobody", "wrong-password").await;
     assert_eq!(status, 401);
     assert_eq!(unknown, body);
 
-    // Логин не по формату — это ошибка запроса, а не отказ в доступе.
+    // A malformed login is a request error, not a refusal of access.
     let (status, body) = server.login("Alice!", PASSWORD).await;
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], json!("bad_request"));
@@ -659,16 +682,16 @@ async fn brute_force_is_rate_limited() {
 
     for attempt in 0..10 {
         let (status, _) = server.login("carol", "wrong-password").await;
-        assert_eq!(status, 401, "попытка {attempt}");
+        assert_eq!(status, 401, "attempt {attempt}");
     }
     let (status, body) = server.login("carol", "wrong-password").await;
     assert_eq!(status, 429);
     assert_eq!(body["code"], json!("rate_limited"));
 
-    // Даже с верным паролем: лимит на логин, пока окно не истечёт.
+    // Even with the right password: the limit is per login until the window passes.
     let (status, _) = server.login("carol", PASSWORD).await;
     assert_eq!(status, 429);
-    // Соседняя учётка не задета.
+    // The neighbouring account is untouched.
     let (status, _) = server.login("alice", PASSWORD).await;
     assert_eq!(status, 200);
 }
@@ -701,27 +724,30 @@ async fn refresh_extends_the_session() {
 async fn blocking_a_user_revokes_a_live_token() {
     let server = Server::start().await;
     let token = server.token("carol").await;
-    server.connect_with_token(&token).await; // токен рабочий
+    server.connect_with_token(&token).await; // the token works
 
     Store::open(&server.users_db)
         .unwrap()
         .set_disabled(&UserId::new("carol").unwrap(), true)
         .unwrap();
 
-    // Сервер перечитывает хранилище сам, рестарт не нужен.
+    // The server re-reads the store itself, no restart needed.
     let Err(err) = server.connect_with_header(&token).await else {
         panic!("disabled user must not connect");
     };
     assert!(err.contains("401"), "expected HTTP 401, got {err}");
 
     let (status, _) = server.login("carol", PASSWORD).await;
-    assert_eq!(status, 401, "заблокированный не должен входить и по паролю");
+    assert_eq!(
+        status, 401,
+        "a disabled user must not sign in, password or not"
+    );
 }
 
-// ------------------------------------------------------ регистрация по приглашению
+// ------------------------------------------------------- registration by invite
 
-/// Выпускает приглашение так же, как это делает администратор, и возвращает
-/// сам токен (из ссылки вида `https://host/i#<токен>`).
+/// Issues an invite the way an administrator does and returns the token itself
+/// (out of a link of the form `https://host/i#<token>`).
 fn issue_invite(server: &Server, role: &str) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_justcallctl"))
         .args(["invite", "create", "--by", "root", "--role", role])
@@ -730,11 +756,14 @@ fn issue_invite(server: &Server, role: &str) -> String {
         .expect("justcallctl runs");
     assert!(
         out.status.success(),
-        "invite create упало: {}",
+        "invite create failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let link = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    link.rsplit('#').next().expect("токен в якоре").to_owned()
+    link.rsplit('#')
+        .next()
+        .expect("the token in the fragment")
+        .to_owned()
 }
 
 #[tokio::test]
@@ -767,22 +796,22 @@ async fn an_invite_turns_into_a_working_account() {
     assert_eq!(body["userId"], json!("ivanov"));
     assert_eq!(body["role"], json!("user"));
 
-    // Регистрация сразу даёт рабочий токен — отдельный вход не нужен.
+    // Registration hands out a working token at once — no separate sign-in needed.
     let token = body["token"].as_str().unwrap().to_owned();
     let mut ivanov = server.connect_with_token(&token).await;
     assert_eq!(ivanov.expect("ready").await["userId"], json!("ivanov"));
 
-    // И обычный вход по паролю тоже работает.
+    // And an ordinary password sign-in works too.
     let (status, _) = server.login("ivanov", "brand-new-password").await;
     assert_eq!(status, 200);
 
-    // Но никого он пока не видит и никому не виден: номера у него нет.
+    // But they see nobody and nobody sees them: they have no number.
     let (_, body) = server.request("GET", "/users", Some(&token), None).await;
     assert_eq!(body["count"], json!(0), "{body}");
     let (_, body) = server.get_as("/users", "alice").await;
     assert!(!body.to_string().contains("ivanov"), "{body}");
 
-    // Связь появляется, когда номера вписаны с обеих сторон.
+    // The link appears once the numbers are written down on both sides.
     let number = "79005550001";
     let alice = server.token("alice").await;
     for (method, path, token, body) in [
@@ -837,7 +866,7 @@ async fn an_invite_works_exactly_once() {
     assert_eq!(status, 410);
     assert_eq!(body["code"], json!("invite_used"));
 
-    // Второй учётки не появилось.
+    // No second account appeared.
     let (_, users) = server.get_as("/admin/users", "root").await;
     assert!(!users.to_string().contains("petrov"));
 }
@@ -851,7 +880,7 @@ async fn invite_refusals_are_distinguishable() {
             "POST",
             "/invites/check",
             None,
-            Some(json!({"token": "никогда-не-выпускался"})),
+            Some(json!({"token": "never-was-issued"})),
         )
         .await;
     assert_eq!(status, 404);
@@ -863,7 +892,7 @@ async fn invite_refusals_are_distinguishable() {
         server.request("POST", "/invites/redeem", None, Some(body))
     };
 
-    // Занятый логин и слабый пароль — разные экраны у клиента.
+    // A taken login and a weak password are different screens in the client.
     let (status, body) = redeem("alice", "brand-new-password").await;
     assert_eq!(status, 409);
     assert_eq!(body["code"], json!("login_taken"));
@@ -876,7 +905,7 @@ async fn invite_refusals_are_distinguishable() {
     assert_eq!(status, 400, "{body}");
     assert_eq!(body["code"], json!("bad_request"));
 
-    // Ни одна из осечек не сожгла приглашение.
+    // None of the misfires burned the invite.
     let (status, _) = redeem("ivanov", "brand-new-password").await;
     assert_eq!(status, 200);
 }
@@ -917,8 +946,8 @@ async fn a_revoked_invite_is_refused() {
 #[tokio::test]
 async fn an_admin_invite_creates_an_admin() {
     let server = Server::start().await;
-    // Освобождаем место: `root` из seed_users — единственный админ, а его
-    // теперь ровно столько же, сколько может быть — один.
+    // We free the seat: `root` from seed_users is the only admin, and there are
+    // exactly as many of them as there can be — one.
     Store::open(&server.users_db)
         .unwrap()
         .set_role(&UserId::new("root").unwrap(), Role::User)
@@ -936,7 +965,7 @@ async fn an_admin_invite_creates_an_admin() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["role"], json!("admin"));
 
-    // Роль настоящая: админские ручки открылись.
+    // The role is real: the admin endpoints opened up.
     let (status, _) = server
         .request(
             "GET",
@@ -948,9 +977,9 @@ async fn an_admin_invite_creates_an_admin() {
     assert_eq!(status, 200);
 }
 
-// ------------------------------------------------- один админ, и он главный
+// ------------------------------------------ exactly one admin, and they are in charge
 
-/// Второй `--role admin` не выпустить, пока первый администратор на месте.
+/// A second `--role admin` cannot be issued while the first administrator is in place.
 #[tokio::test]
 async fn a_second_admin_invite_is_refused_while_one_exists() {
     let server = Server::start().await;
@@ -959,7 +988,10 @@ async fn a_second_admin_invite_is_refused_while_one_exists() {
         .env("USERS_DB", &server.users_db)
         .output()
         .expect("justcallctl runs");
-    assert!(!out.status.success(), "второй invite --role admin прошёл");
+    assert!(
+        !out.status.success(),
+        "a second invite --role admin went through"
+    );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("only one admin"),
         "{}",
@@ -967,9 +999,9 @@ async fn a_second_admin_invite_is_refused_while_one_exists() {
     );
 }
 
-/// Ссылку с ролью admin могли выпустить, пока админа не было; если он
-/// тем временем появился другим путём, погашение отказывает, а не
-/// заводит второго.
+/// A link with the admin role could have been issued while there was no admin; if
+/// one appeared by another route meanwhile, redemption refuses instead of
+/// creating a second one.
 #[tokio::test]
 async fn a_stale_admin_invite_is_refused_once_an_admin_exists() {
     let server = Server::start().await;
@@ -995,9 +1027,9 @@ async fn a_stale_admin_invite_is_refused_once_an_admin_exists() {
     assert!(!users.to_string().contains("newadmin"), "{users}");
 }
 
-// ------------------------------------------- приглашения из самого приложения
+// ------------------------------------------------- invites from the app itself
 
-/// Любой вошедший зовёт кого-то сам, без администратора и без `justcallctl`.
+/// Anyone signed in invites somebody themselves, no administrator, no `justcallctl`.
 #[tokio::test]
 async fn a_user_can_self_issue_a_working_invite() {
     let server = Server::start().await;
@@ -1026,8 +1058,8 @@ async fn a_user_can_self_issue_a_working_invite() {
         )
         .await;
     assert_eq!(status, 200, "{body}");
-    // Даже если приглашение выпустил бы админ, роль самостоятельного
-    // приглашения — всегда `user`: наделать себе администраторов так нельзя.
+    // Even if an admin issued it, the role of a self-issued invite is always
+    // `user`: minting administrators this way is impossible.
     assert_eq!(body["role"], json!("user"));
 
     let dave_token = body["token"].as_str().unwrap().to_owned();
@@ -1035,7 +1067,7 @@ async fn a_user_can_self_issue_a_working_invite() {
     assert_eq!(dave.expect("ready").await["userId"], json!("dave"));
 }
 
-/// Без токена ссылку не выпустить — ручка не для анонимов.
+/// No link without a token — the endpoint is not for anonymous callers.
 #[tokio::test]
 async fn self_issued_invites_need_a_token() {
     let server = Server::start().await;
@@ -1043,8 +1075,8 @@ async fn self_issued_invites_need_a_token() {
     assert_eq!(status, 401);
 }
 
-/// Тот же принцип, что и у смены номера: перебор ограничен окном, а не
-/// учётной записью целиком.
+/// The same principle as with changing a number: enumeration is bounded by a
+/// window, not by the account as a whole.
 #[tokio::test]
 async fn self_issued_invites_run_out_of_budget() {
     let server = Server::start().await;
@@ -1060,9 +1092,9 @@ async fn self_issued_invites_run_out_of_budget() {
             refused += 1;
         }
     }
-    assert!(refused >= 1, "перебор приглашений не был остановлен");
+    assert!(refused >= 1, "invite flooding was not stopped");
 
-    // Лимит бьёт по конкретной ручке, а не по учётной записи целиком.
+    // The limit targets one endpoint, not the account as a whole.
     let (status, _) = server.request("GET", "/me", Some(&token), None).await;
     assert_eq!(status, 200);
 }
@@ -1071,14 +1103,14 @@ async fn self_issued_invites_run_out_of_budget() {
 async fn the_invite_page_keeps_the_token_out_of_the_request() {
     let server = Server::start().await;
     let (status, _) = server.request("GET", "/i", None, None).await;
-    assert_eq!(status, 200, "страница приглашения должна отдаваться");
+    assert_eq!(status, 200, "the invite page has to be served");
 
-    // Токен живёт в якоре, поэтому сервер его в запросе не видит вовсе —
-    // страница достаёт его из location.hash и шлёт в теле POST.
+    // The token lives in the fragment, so the server never sees it in the request —
+    // the page reads it from location.hash and sends it in the POST body.
     let (status, _) = server.request("GET", "/i#anything", None, None).await;
     assert_eq!(status, 200);
 
-    // App Links не настроены — это нормальное состояние до появления клиента.
+    // App Links are not configured — a normal state before the client exists.
     let (status, _) = server
         .request("GET", "/.well-known/assetlinks.json", None, None)
         .await;
@@ -1087,8 +1119,8 @@ async fn the_invite_page_keeps_the_token_out_of_the_request() {
 
 // --------------------------------------------------------- /server-info
 
-/// Без токена ручка не отвечает — это не экран логина, а информация для уже
-/// вошедшего клиента.
+/// Without a token the endpoint stays silent — this is not the sign-in screen but
+/// information for a client that already signed in.
 #[tokio::test]
 async fn server_info_needs_a_token() {
     let server = Server::start().await;
@@ -1096,8 +1128,8 @@ async fn server_info_needs_a_token() {
     assert_eq!(status, 401);
 }
 
-/// По умолчанию имя сервера выводится из `PUBLIC_URL`, а контакт
-/// администратора пуст, если его не задали.
+/// By default the server name is derived from `DOMAIN`, and the admin contact is
+/// empty when nobody set it.
 #[tokio::test]
 async fn server_info_reports_defaults() {
     let server = Server::start().await;
@@ -1108,7 +1140,7 @@ async fn server_info_reports_defaults() {
     assert_eq!(body["min_client_version"], json!(1));
 }
 
-/// Всё, что задано в окружении, доходит до клиента как есть.
+/// Whatever is set in the environment reaches the client as is.
 #[tokio::test]
 async fn server_info_reflects_configured_identity() {
     let port = free_port();
@@ -1119,8 +1151,8 @@ async fn server_info_reflects_configured_identity() {
         true,
         &[
             ("SERVER_NAME", "calls.frum.live"),
-            ("DISPLAY_NAME", "Домашняя звонилка"),
-            ("ADMIN_DISPLAY_NAME", "Фрум"),
+            ("DISPLAY_NAME", "Home calling"),
+            ("ADMIN_DISPLAY_NAME", "Frum"),
             ("ADMIN_CONTACT", "@frum_tg"),
             ("MIN_CLIENT_VERSION", "3"),
         ],
@@ -1133,47 +1165,48 @@ async fn server_info_reflects_configured_identity() {
         body,
         json!({
             "server_name": "calls.frum.live",
-            "display_name": "Домашняя звонилка",
-            "admin_display_name": "Фрум",
+            "display_name": "Home calling",
+            "admin_display_name": "Frum",
             "admin_contact": "@frum_tg",
             "min_client_version": 3,
-            // FCM в тестах не настроен: клиенту остаётся постоянное соединение.
+            // FCM is not configured in the tests: a permanent connection is all
+            // the client has.
             "fcm_supported": false,
         })
     );
 }
 
-// ------------------------------------------------- отладочная поверхность
+// ------------------------------------------------------------ the debug surface
 
-/// По умолчанию отладочной страницы нет, а токен в query не принимается.
+/// By default there is no debug page, and a token in the query is not accepted.
 #[tokio::test]
 async fn the_debug_surface_is_off_by_default() {
     let server = Server::start().await;
 
     let (status, _) = server.request("GET", "/", None, None).await;
-    assert_eq!(status, 404, "отладочная страница не для боевого режима");
+    assert_eq!(status, 404, "the debug page is not for production");
 
-    // Токен настоящий — отказ именно из-за того, что он в query-строке,
-    // а она целиком оседает в логах обратного прокси.
+    // The token is real — the refusal is precisely because it is in the query
+    // string, which settles wholesale in the reverse proxy's logs.
     let token = server.token("alice").await;
     let err = match server.connect_with_query(&token).await {
         Err(err) => err,
-        Ok(_) => panic!("query-токен не должен пускать"),
+        Ok(_) => panic!("a query token must not let anyone in"),
     };
-    assert!(err.contains("401"), "ожидался 401, получено: {err}");
+    assert!(err.contains("401"), "expected 401, got: {err}");
 
-    // Тот же токен в заголовке работает: закрыт канал, а не учётная запись.
+    // The same token in a header works: the channel is closed, not the account.
     server
         .connect_with_header(&token)
         .await
-        .expect("заголовок остаётся рабочим");
+        .expect("the header keeps working");
 
-    // `/i` под флаг не попадает: по этой ссылке заводят учётные записи.
+    // `/i` is not behind the flag: accounts are created through that link.
     let (status, _) = server.request("GET", "/i", None, None).await;
     assert_eq!(status, 200);
 }
 
-/// С флагом возвращается и то, и другое — иначе отлаживать нечем.
+/// With the flag both come back — otherwise there is nothing to debug with.
 #[tokio::test]
 async fn debug_ui_brings_the_page_and_the_query_token_back() {
     let port = free_port();
@@ -1188,22 +1221,22 @@ async fn debug_ui_brings_the_page_and_the_query_token_back() {
 
     let raw = server.raw_request("GET", "/", None, None).await;
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw:.60}");
-    // У страницы политика своя, мягче общей `default-src 'none'`: без
-    // `unsafe-inline` её собственный скрипт не запустится.
+    // The page has a policy of its own, softer than the blanket `default-src
+    // 'none'`: without `unsafe-inline` its own script would not run.
     assert!(
         raw.to_lowercase()
             .contains("content-security-policy: default-src 'self'"),
-        "у страницы должна быть своя политика: {raw:.400}"
+        "the page has to carry a policy of its own: {raw:.400}"
     );
 
     let token = server.token("alice").await;
     server
         .connect_with_query(&token)
         .await
-        .expect("под флагом query-токен работает");
+        .expect("under the flag a query token works");
 }
 
-/// Заголовки, которые не должны зависеть от настроек прокси.
+/// The headers that must not depend on the proxy's settings.
 #[tokio::test]
 async fn responses_carry_hardening_headers() {
     let server = Server::start().await;
@@ -1218,15 +1251,15 @@ async fn responses_carry_hardening_headers() {
     ] {
         assert!(
             raw.to_lowercase().contains(&header.to_lowercase()),
-            "нет заголовка {header}: {raw:.400}"
+            "no {header} header: {raw:.400}"
         );
     }
 }
 
-// ------------------------------------------------------------- лимит номера
+// ------------------------------------------------------ the phone number limit
 
-/// Ответы «занят» и «принят» одинаково сообщают, есть ли у номера учётная
-/// запись, поэтому перебор упирается в лимит — считаются все попытки.
+/// The answers "taken" and "accepted" tell equally well whether a number has an
+/// account, so enumeration runs into the limit — every attempt counts.
 #[tokio::test]
 async fn probing_phone_numbers_runs_out_of_budget() {
     let server = Server::start().await;
@@ -1247,9 +1280,9 @@ async fn probing_phone_numbers_runs_out_of_budget() {
             refused += 1;
         }
     }
-    assert!(refused >= 2, "перебор номеров не был остановлен");
+    assert!(refused >= 2, "number enumeration was not stopped");
 
-    // Лимит бьёт по перебору, а не по учётной записи: остальное работает.
+    // The limit targets enumeration, not the account: everything else works.
     let (status, _) = server.request("GET", "/me", Some(&token), None).await;
     assert_eq!(status, 200);
 }
@@ -1258,7 +1291,7 @@ async fn probing_phone_numbers_runs_out_of_budget() {
 async fn changing_a_password_invalidates_issued_tokens() {
     let server = Server::start().await;
     let token = server.token("carol").await;
-    server.connect_with_token(&token).await; // пока рабочий
+    server.connect_with_token(&token).await; // still working
 
     let out = Command::new(env!("CARGO_BIN_EXE_justcallctl"))
         .args(["user", "passwd", "carol", "--password", "yet-another-pass"])
@@ -1267,10 +1300,10 @@ async fn changing_a_password_invalidates_issued_tokens() {
         .expect("justcallctl runs");
     assert!(out.status.success());
 
-    // Токен, выданный до смены пароля, больше не годится ни для сокета,
-    // ни для продления сессии.
+    // A token issued before the password change is no good for the socket or for
+    // extending the session.
     let Err(err) = server.connect_with_header(&token).await else {
-        panic!("старый токен не должен подключаться");
+        panic!("the old token must not connect");
     };
     assert!(err.contains("401"), "{err}");
 
@@ -1280,21 +1313,21 @@ async fn changing_a_password_invalidates_issued_tokens() {
     assert_eq!(status, 401);
     assert_eq!(body["code"], json!("token_expired"));
 
-    // По новому паролю вход есть.
+    // With the new password signing in works.
     let (status, _) = server.login("carol", "yet-another-pass").await;
     assert_eq!(status, 200);
 }
 
-// ------------------------------------------------------------ справочник /users
+// --------------------------------------------------------- the /users directory
 
 #[tokio::test]
 async fn directory_lists_mutual_contacts_only() {
     let server = Server::start().await;
 
     let (status, _) = server.request("GET", "/users", None, None).await;
-    assert_eq!(status, 401, "справочник не для анонимов");
+    assert_eq!(status, 401, "the directory is not for anonymous callers");
 
-    // Обычному пользователю он доступен — в отличие от /admin/*.
+    // An ordinary user has access — unlike with /admin/*.
     let (status, body) = server.get_as("/users", "alice").await;
     assert_eq!(status, 200, "{body}");
 
@@ -1307,38 +1340,38 @@ async fn directory_lists_mutual_contacts_only() {
     assert_eq!(
         names,
         vec!["bob", "carol", "root"],
-        "себя в списке быть не должно"
+        "one must not be in one's own list"
     );
     assert_eq!(body["count"], json!(3));
 
-    // Наружу уходит только то, что нужно для звонка.
+    // Only what is needed for a call goes out.
     let bob = &body["users"][0];
     assert_eq!(bob["online"], json!(false));
     assert_eq!(
         bob["phone"],
         json!(seeded_phone("bob").as_str()),
-        "номер — тот самый, что лежит в записной книжке звонящего"
+        "the number is the one in the caller's address book"
     );
     assert!(
         bob.get("busy").is_none(),
-        "занятость в справочнике не показывается вообще"
+        "busy state is not shown in the directory at all"
     );
     assert!(
         bob.get("role").is_none(),
-        "роль абонента никого не касается"
+        "a subscriber's role is nobody's business"
     );
     assert!(bob.get("callId").is_none());
     assert!(!body.to_string().contains("$argon2"));
 }
 
-/// Главное правило: пока обе стороны не вписали номера друг друга, в списке
-/// нет никого — и позвонить тоже нельзя.
+/// The main rule: until both sides have written each other's numbers down the
+/// list holds nobody — and no call goes through either.
 #[tokio::test]
 async fn a_one_sided_contact_shows_nothing() {
     let server = Server::start().await;
     let token = server.token("alice").await;
 
-    // Начинаем с чистого листа: alice забывает всех, кого ей завели.
+    // We start from a clean slate: alice forgets everyone she was given.
     for peer in ["bob", "carol", "root"] {
         let (status, _) = server
             .request(
@@ -1355,10 +1388,10 @@ async fn a_one_sided_contact_shows_nothing() {
     assert_eq!(
         body["count"],
         json!(0),
-        "своих контактов не осталось: {body}"
+        "no contacts of her own are left: {body}"
     );
 
-    // У bob номер alice по-прежнему записан — но ему это ничего не даёт.
+    // bob still has alice's number written down — and it gets him nothing.
     let (_, body) = server.get_as("/users", "bob").await;
     let names: Vec<&str> = body["users"]
         .as_array()
@@ -1366,17 +1399,17 @@ async fn a_one_sided_contact_shows_nothing() {
         .iter()
         .map(|u| u["userId"].as_str().unwrap())
         .collect();
-    assert_eq!(names, vec!["carol", "root"], "alice пропала и у него");
+    assert_eq!(names, vec!["carol", "root"], "alice vanished for him too");
 
-    // И звонок в одностороннем порядке не проходит: ответ ровно такой же,
-    // как на звонок несуществующему абоненту.
+    // And a one-sided call does not go through: the answer is exactly the same as
+    // for a call to a non-existent subscriber.
     let mut bob = server.connect("bob").await;
     bob.expect("ready").await;
     bob.send(json!({"type":"invite","callId":call_id(),"to":"alice","sdp":"v=0 offer"}))
         .await;
     assert_eq!(bob.expect("error").await["code"], json!("user_offline"));
 
-    // Взаимность возвращается — возвращается и связь.
+    // Reciprocity returns — and so does the link.
     let (status, _) = server
         .request(
             "POST",
@@ -1392,8 +1425,8 @@ async fn a_one_sided_contact_shows_nothing() {
     assert_eq!(body["count"], json!(1));
 }
 
-/// Занятость не видна в справочнике: иначе две «занятые» строки рядом
-/// выдавали бы, что эти двое разговаривают друг с другом.
+/// Busy state is invisible in the directory: otherwise two "busy" rows side by
+/// side would betray that those two are talking to each other.
 #[tokio::test]
 async fn the_directory_never_reveals_who_is_busy() {
     let server = Server::start().await;
@@ -1404,22 +1437,22 @@ async fn the_directory_never_reveals_who_is_busy() {
     assert_eq!(bob_row(&body)["userId"], json!("bob"));
     assert_eq!(bob_row(&body)["online"], json!(true));
 
-    // Идёт звонок — со стороны он никак не заметен.
+    // A call is under way — and from the outside nothing shows.
     let id = invite(&mut alice, &mut bob, "bob").await;
     let (_, body) = server.get_as("/users", "carol").await;
     assert!(
         !body.to_string().contains("busy"),
-        "ни поля, ни признака занятости: {body}"
+        "neither a field nor a hint of busy state: {body}"
     );
     for row in body["users"].as_array().unwrap() {
         assert_eq!(
             row["online"],
             json!(row["userId"] == json!("alice") || row["userId"] == json!("bob")),
-            "видно только присутствие: {row}"
+            "only presence is visible: {row}"
         );
     }
 
-    // Узнать о занятости можно единственным способом — позвонив.
+    // There is exactly one way to learn about busy state — by calling.
     let mut carol = server.connect("carol").await;
     carol.expect("ready").await;
     carol
@@ -1431,7 +1464,7 @@ async fn the_directory_never_reveals_who_is_busy() {
     alice.expect("ended").await;
     bob.expect("ended").await;
 
-    // Отключившийся уходит в офлайн — присутствие показывать можно.
+    // Whoever disconnects goes offline — presence may be shown.
     drop(bob);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (_, body) = server.get_as("/users", "alice").await;
@@ -1448,19 +1481,19 @@ async fn a_dropped_participant_holds_the_line_until_the_grace_period_ends() {
     drop(bob);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Звонок ещё жив, но в справочнике от этого видно только офлайн.
+    // The call is still alive, but all the directory shows for it is offline.
     let (_, body) = server.get_as("/users", "carol").await;
     let row = body["users"]
         .as_array()
         .unwrap()
         .iter()
         .find(|u| u["userId"] == json!("bob"))
-        .expect("bob в справочнике")
+        .expect("bob is in the directory")
         .clone();
     assert_eq!(row["online"], json!(false));
 
-    // Дозвониться нельзя, и причина именно «офлайн»: при invite это
-    // проверяется раньше занятости.
+    // The call does not go through, and the reason is "offline": on an invite that
+    // is checked before busy state.
     let mut carol = server.connect("carol").await;
     carol.expect("ready").await;
     carol
@@ -1489,7 +1522,7 @@ async fn directory_hides_blocked_users() {
     assert_eq!(
         names,
         vec!["bob", "root"],
-        "до заблокированного не дозвониться"
+        "a disabled user cannot be reached"
     );
 }
 
@@ -1498,14 +1531,14 @@ async fn a_call_placed_from_the_directory_goes_through() {
     let server = Server::start().await;
     let (mut alice, mut bob) = pair(&server).await;
 
-    // Ровно то, что делает клиент: берёт имя из справочника и звонит по нему.
+    // Exactly what the client does: takes a name from the directory and calls it.
     let (_, body) = server.get_as("/users", "alice").await;
     let peer = body["users"]
         .as_array()
         .unwrap()
         .iter()
         .find(|u| u["online"] == json!(true))
-        .expect("есть кому позвонить")["userId"]
+        .expect("there is somebody to call")["userId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -1517,7 +1550,7 @@ async fn a_call_placed_from_the_directory_goes_through() {
     alice.expect("accepted").await;
 }
 
-// ---------------------------------------------------- свой номер и контакты
+// ------------------------------------------------ one's own number and contacts
 
 #[tokio::test]
 async fn a_number_can_be_set_changed_and_taken_away() {
@@ -1537,21 +1570,21 @@ async fn a_number_can_be_set_changed_and_taken_away() {
     assert_eq!(body["userId"], json!("alice"));
     assert_eq!(body["phone"], json!(seeded_phone("alice").as_str()));
 
-    // Значимы только цифры: скобки и пробелы — оформление.
+    // Only the digits matter: brackets and spaces are decoration.
     let (status, body) = put(json!("+7 (900) 765-43-21")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["phone"], json!("79007654321"));
 
-    // Проверки владения нет вовсе — но чужой номер занят.
+    // There is no ownership check at all — but somebody else's number is taken.
     let (status, body) = put(json!(seeded_phone("bob").as_str())).await;
     assert_eq!(status, 409);
     assert_eq!(body["code"], json!("phone_taken"));
 
-    // Мусор отсекается разбором запроса.
-    let (status, body) = put(json!("не номер")).await;
+    // Garbage is cut off while parsing the request.
+    let (status, body) = put(json!("not a number")).await;
     assert_eq!(status, 400, "{body}");
 
-    // Снятый номер убирает абонента отовсюду: его больше некому добавить.
+    // A cleared number removes the subscriber everywhere: nobody can add them.
     let (status, body) = put(Value::Null).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["phone"], json!(null));
@@ -1575,8 +1608,8 @@ async fn the_contact_list_says_nothing_about_who_is_registered() {
         )
     };
 
-    // Номер, за которым нет учётки, добавляется ровно так же, как настоящий:
-    // иначе книжка стала бы способом проверять, кто здесь зарегистрирован.
+    // A number with no account behind it is added exactly like a real one:
+    // otherwise the book would become a way to check who is registered here.
     let (status, body) = post("+7 999 000-11-22").await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["changed"], json!(true));
@@ -1589,7 +1622,7 @@ async fn the_contact_list_says_nothing_about_who_is_registered() {
 
     let (status, body) = post("79990001122").await;
     assert_eq!(status, 200);
-    assert_eq!(body["changed"], json!(false), "повтор — не ошибка");
+    assert_eq!(body["changed"], json!(false), "a repeat is not an error");
 
     let (status, body) = server
         .request("GET", "/me/contacts", Some(&token), None)
@@ -1598,7 +1631,7 @@ async fn the_contact_list_says_nothing_about_who_is_registered() {
     assert_eq!(
         body["count"],
         json!(4),
-        "трое заведённых плюс несуществующий"
+        "three created accounts plus a non-existent one"
     );
 
     let (status, body) = server
@@ -1613,7 +1646,8 @@ async fn the_contact_list_says_nothing_about_who_is_registered() {
     assert_eq!(body["changed"], json!(true));
     assert_eq!(body["count"], json!(3));
 
-    // Чужая книжка недоступна: ручка всегда про того, кто пришёл с токеном.
+    // Somebody else's book is out of reach: the endpoint is always about the
+    // holder of the token.
     let (_, body) = server
         .request("GET", "/me/contacts", Some(&token), None)
         .await;
@@ -1637,7 +1671,7 @@ async fn contacts_need_a_token() {
     }
 }
 
-// ------------------------------------------------------------- push-токены
+// -------------------------------------------------------------- push tokens
 
 #[tokio::test]
 async fn a_push_token_is_registered_and_taken_back() {
@@ -1654,8 +1688,8 @@ async fn a_push_token_is_registered_and_taken_back() {
         .await;
     assert_eq!(status, 204, "{body}");
 
-    // Повтор — не ошибка: FCM обновляет токен когда захочет, и клиент шлёт
-    // его при каждом входе.
+    // A repeat is not an error: FCM rotates the token whenever it likes, and the
+    // client sends it on every sign-in.
     let (status, _) = server
         .request(
             "POST",
@@ -1666,7 +1700,7 @@ async fn a_push_token_is_registered_and_taken_back() {
         .await;
     assert_eq!(status, 204);
 
-    // Платформа необязательна: другого клиента пока нет.
+    // The platform is optional: there is no other client yet.
     let (status, _) = server
         .request(
             "POST",
@@ -1687,8 +1721,8 @@ async fn a_push_token_is_registered_and_taken_back() {
         .await;
     assert_eq!(status, 204);
 
-    // Снятие незнакомого токена — тоже успех: ручка идемпотентна, и «нет
-    // такого» не должно рассказывать, за кем он числится.
+    // Removing an unknown token is a success too: the endpoint is idempotent, and
+    // "no such token" must not reveal whose it is.
     let (status, _) = server
         .request(
             "DELETE",
@@ -1705,7 +1739,7 @@ async fn a_push_token_is_checked_before_it_reaches_the_database() {
     let server = Server::start().await;
     let token = server.token("bob").await;
 
-    for bad in [json!(""), json!("   "), json!("с пробелом внутри")] {
+    for bad in [json!(""), json!("   "), json!("with a space inside")] {
         let (status, body) = server
             .request(
                 "POST",
@@ -1718,7 +1752,7 @@ async fn a_push_token_is_checked_before_it_reaches_the_database() {
         assert_eq!(body["code"], json!("bad_request"));
     }
 
-    // Неизвестная платформа отсекается разбором запроса.
+    // An unknown platform is cut off while parsing the request.
     let (status, _) = server
         .request(
             "POST",
@@ -1738,12 +1772,12 @@ async fn a_push_token_is_checked_before_it_reaches_the_database() {
                 Some(json!({ "token": "device-bob-1" })),
             )
             .await;
-        assert_eq!(status, 401, "{method} без токена");
+        assert_eq!(status, 401, "{method} without a token");
     }
 }
 
-/// Фоллбэк (§14): FCM на сервере не настроен, токенов ни у кого нет — звонок
-/// офлайн-абоненту отвечает ровно тем же, чем отвечал до появления пушей.
+/// The fallback (§14): FCM is not configured on the server and nobody has a
+/// token — a call to an offline subscriber answers exactly as it did before push.
 #[tokio::test]
 async fn without_fcm_an_offline_callee_is_still_user_offline() {
     let server = Server::start().await;
@@ -1759,10 +1793,10 @@ async fn without_fcm_an_offline_callee_is_still_user_offline() {
 
     let msg = alice.expect("error").await;
     assert_eq!(msg["code"], json!("user_offline"));
-    assert_eq!(server.live_calls().await, 0, "звонок не заводится");
+    assert_eq!(server.live_calls().await, 0, "no call is created");
 }
 
-// -------------------------------------------------------------- админское API
+// ------------------------------------------------------------------ admin API
 
 #[tokio::test]
 async fn admin_endpoints_require_the_admin_role() {
@@ -1770,21 +1804,22 @@ async fn admin_endpoints_require_the_admin_role() {
 
     for path in ["/admin/users", "/admin/calls"] {
         let (status, _) = server.request("GET", path, None, None).await;
-        assert_eq!(status, 401, "{path} без токена");
+        assert_eq!(status, 401, "{path} without a token");
 
         let (status, body) = server.get_as(path, "alice").await;
-        assert_eq!(status, 403, "{path} обычным пользователем");
+        assert_eq!(status, 403, "{path} as an ordinary user");
         assert_eq!(body["code"], json!("forbidden"));
 
         let (status, body) = server.get_as(path, "root").await;
-        assert_eq!(status, 200, "{path} админом: {body}");
+        assert_eq!(status, 200, "{path} as an admin: {body}");
     }
 }
 
 #[tokio::test]
 async fn admin_sees_the_live_call() {
     let server = Server::start().await;
-    // Вход админа заранее: он стоит одного argon2, а звонок живёт RING_TIMEOUT.
+    // The admin signs in beforehand: that costs one argon2, and a call only lives
+    // for RING_TIMEOUT.
     server.token("root").await;
     let (mut alice, mut bob) = pair(&server).await;
     let id = invite(&mut alice, &mut bob, "bob").await;
@@ -1796,7 +1831,11 @@ async fn admin_sees_the_live_call() {
     assert_eq!(call["caller"], json!("alice"));
     assert_eq!(call["callee"], json!("bob"));
     assert_eq!(call["status"], json!("inviting"));
-    assert_eq!(call["talkMs"], Value::Null, "разговор ещё не начался");
+    assert_eq!(
+        call["talkMs"],
+        Value::Null,
+        "the conversation has not started"
+    );
     assert!(call["callerOnline"].as_bool().unwrap());
     assert!(call["startedAt"].as_u64().unwrap() > 0);
 
@@ -1804,18 +1843,15 @@ async fn admin_sees_the_live_call() {
         .await;
     alice.expect("accepted").await;
     bob.send(json!({"type":"connected","callId":id})).await;
-    alice.expect_silence().await; // «connected» уже обработан
+    alice.expect_silence().await; // "connected" has already been handled
 
     let (_, body) = server.get_as("/admin/calls", "root").await;
     let call = &body["calls"][0];
     assert_eq!(call["status"], json!("active"));
-    assert!(
-        call["talkMs"].is_u64(),
-        "у активного звонка есть длительность"
-    );
+    assert!(call["talkMs"].is_u64(), "an active call has a duration");
     assert!(call["ageMs"].as_u64().unwrap() >= call["talkMs"].as_u64().unwrap());
 
-    // Обрыв виден администратору до истечения grace-периода.
+    // The drop is visible to the administrator before the grace period expires.
     drop(bob);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let (_, body) = server.get_as("/admin/calls", "root").await;
@@ -1835,7 +1871,7 @@ async fn admin_sees_every_user_and_who_is_online() {
     let id = invite(&mut alice, &mut bob, "bob").await;
 
     let (_, body) = server.get_as("/admin/users", "root").await;
-    // carol заведена, но не подключена — офлайн-пользователи тоже видны.
+    // carol exists but is not connected — offline users are visible too.
     assert_eq!(body["count"], json!(4));
     let by_id: HashMap<&str, &Value> = body["users"]
         .as_array()
@@ -1854,7 +1890,7 @@ async fn admin_sees_every_user_and_who_is_online() {
     assert_eq!(by_id["carol"]["callId"], Value::Null);
     assert_eq!(by_id["root"]["role"], json!("admin"));
 
-    // Хеши паролей наружу не отдаются ни при каких условиях.
+    // Password hashes are never handed out, under any circumstances.
     assert!(!body.to_string().contains("$argon2"));
     assert!(!body.to_string().contains(PASSWORD));
 }
@@ -1868,7 +1904,7 @@ async fn happy_path_call() {
     bob.send(json!({"type":"ringing","callId":id})).await;
     assert_eq!(alice.expect("ringing").await["callId"], json!(id));
 
-    // Trickle ICE начинается до ответа.
+    // Trickle ICE starts before the answer.
     alice
         .send(json!({"type":"candidate","callId":id,
                      "candidate":{"candidate":"candidate:1 1 udp 1 10.0.0.1 1 typ relay",
@@ -1912,7 +1948,7 @@ async fn reject_declined_and_cancel() {
     assert_eq!(alice.expect("ended").await["reason"], json!("declined"));
     bob.expect("ended").await;
 
-    // Отмена до ответа — обеим сторонам cancelled.
+    // A cancel before the answer — cancelled goes to both sides.
     let id = invite(&mut alice, &mut bob, "bob").await;
     bob.send(json!({"type":"ringing","callId":id})).await;
     alice.expect("ringing").await;
@@ -1929,7 +1965,7 @@ async fn ring_timeout_fires_after_the_configured_budget() {
     let (mut alice, mut bob) = pair(&server).await;
     let id = invite(&mut alice, &mut bob, "bob").await;
 
-    // Переход в Ringing не продлевает бюджет (RING_TIMEOUT_SECS=2 от создания).
+    // Moving to Ringing does not extend the budget (RING_TIMEOUT_SECS=2 from creation).
     bob.send(json!({"type":"ringing","callId":id})).await;
     alice.expect("ringing").await;
 
@@ -1939,7 +1975,7 @@ async fn ring_timeout_fires_after_the_configured_budget() {
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_millis(2500),
-        "бюджет должен считаться от создания звонка, ждали {elapsed:?}"
+        "the budget has to count from the call's creation, waited {elapsed:?}"
     );
     assert_eq!(server.live_calls().await, 0);
 }
@@ -1967,25 +2003,25 @@ async fn busy_offline_and_self_call() {
 
     let id = invite(&mut alice, &mut bob, "bob").await;
 
-    // §9.3: звонок занятому не трогает текущий звонок.
+    // §9.3: calling a busy user does not touch the current call.
     carol
         .send(json!({"type":"invite","callId":call_id(),"to":"bob","sdp":"v=0"}))
         .await;
     assert_eq!(carol.expect("error").await["code"], json!("busy"));
     bob.expect_silence().await;
 
-    // §9.7 сюда не относится: звонок жив.
+    // §9.7 does not apply here: the call is alive.
     alice.send(json!({"type":"hangup","callId":id})).await;
     alice.expect("ended").await;
     bob.expect("ended").await;
 
-    // §9.2: вызываемого нет в реестре.
+    // §9.2: the callee is not in the registry.
     alice
         .send(json!({"type":"invite","callId":call_id(),"to":"dave","sdp":"v=0"}))
         .await;
     assert_eq!(alice.expect("error").await["code"], json!("user_offline"));
 
-    // Звонок самому себе.
+    // A call to oneself.
     alice
         .send(json!({"type":"invite","callId":call_id(),"to":"alice","sdp":"v=0"}))
         .await;
@@ -2010,7 +2046,7 @@ async fn simultaneous_hangup_produces_no_errors() {
     assert_eq!(alice.expect("ended").await["reason"], json!("hangup"));
     assert_eq!(bob.expect("ended").await["reason"], json!("hangup"));
 
-    // Повторный hangup игнорируется молча — ни ошибки, ни второго ended.
+    // A repeated hangup is ignored silently — no error, no second ended.
     alice.send(json!({"type":"hangup","callId":id})).await;
     alice.expect_silence().await;
     bob.expect_silence().await;
@@ -2039,7 +2075,7 @@ async fn garbage_does_not_break_the_connection() {
         );
     }
 
-    // Соединение живо и полностью работоспособно.
+    // The connection is alive and fully operational.
     let id = invite(&mut alice, &mut bob, "bob").await;
     alice.send(json!({"type":"hangup","callId":id})).await;
     alice.expect("ended").await;
@@ -2058,7 +2094,7 @@ async fn oversized_frame_closes_the_connection() {
         .await;
     assert_eq!(alice.expect_closed().await, Some(1009));
 
-    // Сервер жив.
+    // The server is alive.
     assert_eq!(server.health().await["status"], json!("ok"));
 }
 
@@ -2072,8 +2108,8 @@ async fn second_connection_replaces_the_first_and_restores_the_call() {
         .await;
     alice.expect("accepted").await;
     bob.send(json!({"type":"connected","callId":id})).await;
-    // Сообщения одного соединения обрабатываются по порядку: как только
-    // кандидат дошёл до Alice, `connected` заведомо уже учтён.
+    // Messages from one connection are handled in order: once the candidate has
+    // reached Alice, `connected` has certainly been accounted for.
     bob.send(json!({"type":"candidate","callId":id,
                     "candidate":{"candidate":"candidate:1 1 udp 1 10.0.0.2 1 typ relay"}}))
         .await;
@@ -2088,7 +2124,7 @@ async fn second_connection_replaces_the_first_and_restores_the_call() {
         json!({"callId": id, "peer": "alice", "status": "active", "role": "callee"})
     );
 
-    // Звонок не прерван, сигналинг работает через новое соединение.
+    // The call is not interrupted, signalling works over the new connection.
     alice.expect_silence().await;
     bob2.send(json!({"type":"hangup","callId":id})).await;
     alice.expect("ended").await;
@@ -2106,7 +2142,7 @@ async fn short_outage_keeps_the_call_alive() {
     alice.expect("accepted").await;
     alice.send(json!({"type":"connected","callId":id})).await;
 
-    // Обрыв заметно короче RECONNECT_GRACE_SECS=2.
+    // The outage is noticeably shorter than RECONNECT_GRACE_SECS=2.
     drop(bob);
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(server.live_calls().await, 1);
@@ -2117,7 +2153,7 @@ async fn short_outage_keeps_the_call_alive() {
     assert_eq!(ready["activeCall"]["status"], json!("active"));
     alice.expect_silence().await;
 
-    // Опоздавший grace-таймер не должен убить восстановленный звонок.
+    // A late grace timer must not kill the restored call.
     tokio::time::sleep(Duration::from_millis(2000)).await;
     assert_eq!(server.live_calls().await, 1);
 
@@ -2144,11 +2180,11 @@ async fn long_outage_ends_the_call_with_peer_offline() {
     assert_eq!(
         server.online_users().await,
         1,
-        "запись о Bob не должна протечь"
+        "the record about Bob must not leak"
     );
 }
 
-/// Последний пункт §16: записи в реестре не текут.
+/// The last item of §16: registry records do not leak.
 #[tokio::test]
 async fn the_registry_empties_after_a_call() {
     let server = Server::start().await;
@@ -2173,17 +2209,18 @@ async fn the_registry_empties_after_a_call() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!(
-        "реестр не опустел: звонков {}, онлайн {}",
+        "the registry did not empty out: {} calls, {} online",
         server.live_calls().await,
         server.online_users().await
     );
 }
 
-/// `/healthz` открыт всему свету и потому не говорит ничего, кроме «жив».
+/// `/healthz` is open to the world and therefore says nothing beyond "alive".
 ///
-/// Счётчик звонков на открытой ручке выдавал бы факт разговора: наблюдатель
-/// поллит её и видит, когда в системе кто-то говорит. Ровно это знание
-/// прячет правило видимости, убравшее занятость из справочника.
+/// A call counter on an open endpoint would betray the fact of a conversation: an
+/// observer polls it and sees when somebody in the system is talking. That is
+/// exactly the knowledge the visibility rule hides by keeping busy state out of
+/// the directory.
 #[tokio::test]
 async fn healthz_tells_nothing_but_ok() {
     let server = Server::start().await;
@@ -2195,6 +2232,6 @@ async fn healthz_tells_nothing_but_ok() {
     assert_eq!(
         server.health().await,
         json!({"status":"ok"}),
-        "идёт звонок, а открытая ручка об этом молчит"
+        "a call is under way, and the open endpoint says nothing about it"
     );
 }

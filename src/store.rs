@@ -1,17 +1,17 @@
-//! Хранилище пользователей и приглашений поверх SQLite.
+//! The store of users and invites on top of SQLite.
 //!
-//! Почему БД, а не файл: писателей двое — `justcallctl` и сам сервер
-//! (регистрация по приглашению). На JSON это требовало межпроцессной
-//! блокировки, перечитывания по mtime и версии формата внутри самого файла;
-//! любое расхождение версий превращалось в «файл изменился, но прочитать его
-//! я не могу». SQLite снимает это разом: транзакции вместо блокировок, общее
-//! состояние вместо кешей, `PRAGMA user_version` вместо самодельного поля.
+//! Why a database and not a file: there are two writers — `justcallctl` and the
+//! server itself (registration by invite). With JSON that took inter-process
+//! locking, re-reading by mtime and a format version inside the file itself;
+//! any version mismatch turned into "the file changed, but I cannot read it".
+//! SQLite removes all of it at once: transactions instead of locks, shared state
+//! instead of caches, `PRAGMA user_version` instead of a home-made field.
 //!
-//! Одно соединение под мьютексом, а не пул: запросы здесь микросекундные
-//! (десятки пользователей), и единственная дорогая операция — argon2 —
-//! выполняется **вне** блокировки, специально.
+//! One connection behind a mutex, not a pool: the queries here take microseconds
+//! (tens of users), and the only expensive operation — argon2 — runs **outside**
+//! the lock, deliberately.
 //!
-//! Пароли в открытом виде не хранятся и не логируются нигде.
+//! Plaintext passwords are neither stored nor logged anywhere.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -29,41 +29,41 @@ use crate::errors::StoreError;
 
 mod legacy;
 
-/// Минимальная длина пароля. Верхняя граница — чтобы argon2 не считал вечность
-/// на подсунутом мегабайте.
+/// The minimum password length. The upper bound keeps argon2 from grinding
+/// forever on a megabyte somebody slipped in.
 pub const MIN_PASSWORD_LEN: usize = 8;
 pub const MAX_PASSWORD_LEN: usize = 256;
 
-/// Сколько номеров помещается в записную книжку одного человека. Ограничение
-/// не про место в базе, а про то, чтобы книжку нельзя было использовать как
-/// перебор: каждый номер — это заявка на связь с кем-то ещё.
+/// How many numbers fit into one person's address book. The limit is not about
+/// space in the database but about not letting the book be used for enumeration:
+/// every number is a claim on a connection with somebody else.
 pub const MAX_CONTACTS: usize = 1000;
 
-/// Сколько устройств одной учётки сервер согласен будить. Ограничение не про
-/// место в базе: FCM-токен живёт долго, переустановки и смены прошивки
-/// оставляют за собой мёртвые записи, и без предела список растёт вечно.
-/// Лишние вытесняются по давности обновления.
+/// How many devices of one account the server agrees to wake. Not about space in
+/// the database: an FCM token lives long, reinstalls and firmware changes leave
+/// dead records behind, and without a cap the list grows forever. The extra ones
+/// are evicted by how long ago they were refreshed.
 pub const MAX_PUSH_TOKENS: usize = 10;
 
-/// Потолок длины push-токена. Реальный токен FCM — около 160–300 символов;
-/// запас взят с большим избытком, чтобы не переписывать константу за Google.
+/// The push token length ceiling. A real FCM token is about 160–300 characters;
+/// the margin is generous so the constant need not be rewritten after Google.
 pub const MAX_PUSH_TOKEN_LEN: usize = 4096;
 
-/// Отработавшие приглашения хранятся ради истории, но не вечно.
+/// Spent invites are kept for history, but not forever.
 const INVITE_HISTORY_SECS: u64 = 30 * 24 * 3600;
 
-/// Версия схемы в `PRAGMA user_version`. Растёт при каждой миграции.
+/// The schema version in `PRAGMA user_version`. Grows with every migration.
 const SCHEMA_VERSION: i32 = 4;
 
-/// Сколько ждать, если базу держит другой процесс.
+/// How long to wait when another process holds the database.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// Может звонить. Ничего больше.
+    /// Can make calls. Nothing more.
     User,
-    /// Плюс доступ к `/admin/*`.
+    /// Plus access to `/admin/*`.
     Admin,
 }
 
@@ -82,18 +82,18 @@ impl Role {
     fn parse(raw: &str) -> Role {
         match raw {
             "admin" => Role::Admin,
-            // Роль вне словаря — порча данных; безопаснее понизить права,
-            // чем выдать чужие.
+            // A role outside the dictionary is data corruption; lowering the
+            // privileges is safer than handing out somebody else's.
             _ => Role::User,
         }
     }
 }
 
-// ------------------------------------------------------------------ платформа
+// -------------------------------------------------------------------- platform
 
-/// Откуда пришёл push-токен. Сервер эту величину не толкует — она нужна
-/// администратору при разборе «почему до этого телефона не доходит будильник»
-/// и оставляет место для APNs, если он когда-нибудь появится.
+/// Where the push token came from. The server does not interpret this value — it
+/// helps the administrator work out "why this phone gets no wake-up call" and
+/// leaves room for APNs, should it ever show up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Platform {
@@ -112,41 +112,41 @@ impl Platform {
     }
 }
 
-// ---------------------------------------------------------------------- номер
+// --------------------------------------------------------------- phone number
 
-/// Сколько цифр считается номером. Границы широкие намеренно: E.164 разрешает
-/// до 15 цифр, но за ним бывают внутренние и служебные номера.
+/// How many digits count as a number. The bounds are deliberately wide: E.164
+/// allows up to 15 digits, but internal and service numbers live beyond it.
 pub const MIN_PHONE_DIGITS: usize = 5;
 pub const MAX_PHONE_DIGITS: usize = 20;
 
-/// Номер телефона — то, по чему абоненты находят друг друга.
+/// The phone number — what subscribers find each other by.
 ///
-/// Владение номером **не проверяется**: ни звонка, ни SMS, ни кода. Номер —
-/// это общий секрет двух знакомых людей, а не удостоверение личности, и вся
-/// схема держится на том, что обе стороны вписали номера друг друга.
+/// Ownership of a number is **not verified**: no call, no SMS, no code. A number
+/// is a shared secret between two people who know each other, not an identity
+/// document, and the whole scheme rests on both sides writing each other down.
 ///
-/// Канонический вид — только цифры: `+7 (900) 123-45-67` и `79001234567` —
-/// один и тот же номер, иначе видимость зависела бы от того, кто как
-/// расставил скобки. Ведущий `+` тоже отбрасывается: он ничего не различает,
-/// а промахнуться мимо контакта из-за него легко.
+/// The canonical form is digits only: `+7 (900) 123-45-67` and `79001234567` are
+/// the same number, otherwise visibility would depend on who put the brackets
+/// where. The leading `+` is dropped too: it distinguishes nothing and makes it
+/// easy to miss a contact.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct Phone(String);
 
 impl Phone {
     pub fn new(raw: &str) -> Result<Phone, String> {
-        // Разделители — дело вкуса пишущего; буквы в номере означают, что
-        // человек ввёл не номер, и молча выкидывать их нельзя.
+        // Separators are a matter of taste; letters in a number mean the person
+        // typed something that is not a number, and dropping them silently is wrong.
         if let Some(bad) = raw
             .chars()
             .find(|c| !c.is_ascii_digit() && !" +-()".contains(*c))
         {
-            return Err(format!("недопустимый символ {bad:?}"));
+            return Err(format!("invalid character {bad:?}"));
         }
         let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
         if digits.len() < MIN_PHONE_DIGITS || digits.len() > MAX_PHONE_DIGITS {
             return Err(format!(
-                "цифр в номере должно быть {MIN_PHONE_DIGITS}..={MAX_PHONE_DIGITS}"
+                "a number must hold {MIN_PHONE_DIGITS}..={MAX_PHONE_DIGITS} digits"
             ));
         }
         Ok(Phone(digits))
@@ -158,7 +158,7 @@ impl Phone {
 }
 
 impl fmt::Display for Phone {
-    /// Через `pad` — ради `{:<16}` в табличном выводе `justcallctl`.
+    /// Through `pad` — for the sake of `{:<16}` in `justcallctl`'s table output.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(&self.0)
     }
@@ -168,18 +168,18 @@ impl fmt::Display for Phone {
 pub struct UserRecord {
     pub password_hash: String,
     pub role: Role,
-    /// Unix-время создания, секунды.
+    /// The unix time of creation, seconds.
     pub created_at: u64,
-    /// Заблокированный пользователь не входит и не подключается.
+    /// A disabled user neither signs in nor connects.
     pub disabled: bool,
-    /// Свой номер; `None` — не задан, и тогда абонента не видит никто.
+    /// Their own number; `None` means unset, and then nobody sees the subscriber.
     pub phone: Option<Phone>,
-    /// Растёт при каждой смене пароля и попадает в токен. Токен с чужой
-    /// версией отвергается — иначе смена утёкшего пароля ничего не давала бы
-    /// до конца срока жизни токена.
+    /// Grows on every password change and goes into the token. A token with a
+    /// stale version is rejected — otherwise changing a leaked password would
+    /// achieve nothing until the token expired.
     ///
-    /// Счётчик, а не отметка времени: у `iat` в JWT разрешение в одну секунду,
-    /// и токен, выданный в ту же секунду, что и смена пароля, проскакивал бы.
+    /// A counter, not a timestamp: `iat` in a JWT has one-second resolution, and
+    /// a token issued in the same second as the password change would slip through.
     pub password_version: u64,
 }
 
@@ -190,22 +190,22 @@ impl UserRecord {
             role: Role::parse(&row.get::<_, String>("role")?),
             created_at: row.get::<_, i64>("created_at")? as u64,
             disabled: row.get::<_, i64>("disabled")? != 0,
-            // В базе номер уже канонический — проверять его заново незачем.
+            // In the database the number is already canonical — no need to recheck.
             phone: row.get::<_, Option<String>>("phone")?.map(Phone),
             password_version: row.get::<_, i64>("password_version")? as u64,
         })
     }
 }
 
-/// Всё, что нужно для выдачи токена после успешной проверки.
+/// Everything needed to issue a token after a successful check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Credentials {
     pub role: Role,
     pub password_version: u64,
 }
 
-/// Результат проверки пароля. Различать причины наружу нельзя (перечисление
-/// пользователей), но логировать и обрабатывать внутри — нужно.
+/// The result of a password check. The reasons must not be told apart on the
+/// outside (user enumeration), but they do have to be logged and handled inside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     Ok(Credentials),
@@ -213,18 +213,18 @@ pub enum Verdict {
     Disabled,
 }
 
-/// Приглашение — одноразовая ссылка, по которой человек заводит себе учётку.
+/// An invite is a one-shot link a person creates their account with.
 ///
-/// В базе лежит SHA-256 от токена: утечка базы не даёт готовых ссылок.
-/// Argon2 здесь не нужен и вреден — токен и так 256 бит энтропии, а медленный
-/// хеш на публичной ручке стал бы вектором отказа в обслуживании.
+/// The database holds the SHA-256 of the token: a database leak yields no usable
+/// links. Argon2 is neither needed nor helpful here — the token already carries
+/// 256 bits of entropy, and a slow hash on a public endpoint would be a DoS vector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteRecord {
-    /// Роль, которую получит зарегистрировавшийся.
+    /// The role the registering user will get.
     pub role: Role,
     pub created_at: u64,
     pub expires_at: u64,
-    /// Кто выпустил — для разбора «откуда взялся этот пользователь».
+    /// Who issued it — for working out "where did this user come from".
     pub created_by: String,
     pub used_at: Option<u64>,
     pub used_by: Option<String>,
@@ -256,7 +256,7 @@ impl InviteRecord {
         }
     }
 
-    /// Причина отказа для клиента; `Ok(())` — приглашением можно воспользоваться.
+    /// The refusal reason for the client; `Ok(())` means the invite is usable.
     fn usable(&self, now: u64) -> Result<(), StoreError> {
         match self.state(now) {
             InviteState::Active => Ok(()),
@@ -278,29 +278,29 @@ pub enum InviteState {
 impl InviteState {
     pub fn as_str(self) -> &'static str {
         match self {
-            InviteState::Active => "активно",
-            InviteState::Used => "использовано",
-            InviteState::Revoked => "отозвано",
-            InviteState::Expired => "истекло",
+            InviteState::Active => "active",
+            InviteState::Used => "used",
+            InviteState::Revoked => "revoked",
+            InviteState::Expired => "expired",
         }
     }
 }
 
-/// Хеш токена — он же первичный ключ и идентификатор приглашения.
+/// The token hash — also the primary key and the invite identifier.
 pub fn invite_id(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Короткая форма для вывода и для `invite revoke`.
+/// The short form for display and for `invite revoke`.
 pub fn short_id(id: &str) -> &str {
     &id[..12.min(id.len())]
 }
 
 // ---------------------------------------------------------------------- Store
 
-/// Хранилище. Один и тот же тип у сервера и у `justcallctl`: с общей базой
-/// делить их на «читающее» и «пишущее» больше незачем.
+/// The store. The same type for the server and for `justcallctl`: with a shared
+/// database there is no longer any point splitting it into "reader" and "writer".
 #[derive(Debug)]
 pub struct Store {
     conn: Mutex<Connection>,
@@ -308,14 +308,14 @@ pub struct Store {
 }
 
 impl Store {
-    /// Открывает базу, при необходимости создаёт её и переносит данные из
-    /// старого `users.json`, если тот лежит рядом.
+    /// Opens the database, creates it if needed and migrates the data from the old
+    /// `users.json` when one is lying next to it.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
         let fresh = !path.exists();
         if fresh {
-            // Права выставляем до того, как в файле появятся хеши: журналы
-            // `-wal`/`-shm` SQLite создаёт с правами основного файла.
+            // Permissions are set before any hashes appear in the file: SQLite
+            // creates the `-wal`/`-shm` journals with the main file's permissions.
             create_private_file(&path)?;
         }
 
@@ -334,7 +334,7 @@ impl Store {
         Ok(store)
     }
 
-    /// База в памяти — для тестов и только для них.
+    /// An in-memory database — for the tests and only for them.
     pub fn in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory().map_err(|source| StoreError::Db {
             path: ":memory:".into(),
@@ -352,8 +352,8 @@ impl Store {
         &self.path
     }
 
-    /// Режим работы и схема. WAL — чтобы читатель не блокировал писателя:
-    /// сервер читает на каждом подключении, а `justcallctl` пишет когда угодно.
+    /// The working mode and the schema. WAL so a reader does not block a writer:
+    /// the server reads on every connection, `justcallctl` writes whenever.
     fn prepare(&self) -> Result<(), StoreError> {
         let conn = self.lock();
         conn.busy_timeout(BUSY_TIMEOUT).map_err(|e| self.db(e))?;
@@ -361,16 +361,16 @@ impl Store {
             .map_err(|e| self.db(e))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|e| self.db(e))?;
-        // Настройка соединения, а не базы: без неё `ON DELETE CASCADE`
-        // у контактов — просто комментарий, и удалённый пользователь оставит
-        // за собой записную книжку.
+        // A connection setting, not a database one: without it the contacts'
+        // `ON DELETE CASCADE` is a mere comment, and a deleted user leaves their
+        // address book behind.
         conn.pragma_update(None, "foreign_keys", true)
             .map_err(|e| self.db(e))?;
 
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|e| self.db(e))?;
-        // База из будущего: продолжать нельзя, схему мы не понимаем.
+        // A database from the future: we cannot continue, the schema is unknown.
         if version > SCHEMA_VERSION {
             return Err(StoreError::Version {
                 path: self.path.display().to_string(),
@@ -379,19 +379,19 @@ impl Store {
             });
         }
         if version < SCHEMA_VERSION {
-            // Миграции идут до SCHEMA и по одной на версию: `IF NOT EXISTS`
-            // заводит то, чего нет совсем, но уже существующей таблице
-            // колонку не добавляет, а индекс по ней требует её на месте.
+            // Migrations run before SCHEMA, one per version: `IF NOT EXISTS`
+            // creates what is missing entirely, but adds no column to a table
+            // that already exists, and an index over it needs it in place.
             if version == 1 {
                 conn.execute("ALTER TABLE users ADD COLUMN phone TEXT", [])
                     .map_err(|e| self.db(e))?;
             }
             if (1..3).contains(&version) {
-                // version 0 — таблицы users ещё нет вовсе, считать в ней
-                // нечего. version 1..=2 — она уже есть, и до этой версии
-                // админов могло быть сколько угодно; индекс ниже такую базу
-                // не примет и уронит запуск посреди миграции — лучше отказать
-                // сразу, ясным текстом и до записи в схему.
+                // version 0 — there is no users table at all, nothing to count.
+                // version 1..=2 — it exists already, and up to this version there
+                // could be any number of admins; the index below would reject such
+                // a database and fail the start mid-migration — better to refuse
+                // right away, in plain words and before writing the schema.
                 let admins: i64 = conn
                     .query_row(
                         "SELECT count(*) FROM users WHERE role = 'admin'",
@@ -417,8 +417,8 @@ impl Store {
         self.conn.lock().expect("store connection mutex")
     }
 
-    /// Занятая база — не поломка, а повод повторить запрос: наверху это
-    /// превращается в 503, а не в 500.
+    /// A busy database is not a breakage but a reason to retry: upstairs it turns
+    /// into a 503, not a 500.
     fn db(&self, source: rusqlite::Error) -> StoreError {
         if matches!(
             source.sqlite_error_code(),
@@ -434,7 +434,7 @@ impl Store {
         }
     }
 
-    // ------------------------------------------------------------ пользователи
+    // ------------------------------------------------------------------- users
 
     pub fn count(&self) -> Result<usize, StoreError> {
         let conn = self.lock();
@@ -475,8 +475,8 @@ impl Store {
             let (id, record) = row.map_err(|e| self.db(e))?;
             match UserId::new(id.clone()) {
                 Ok(user) => users.push((user, record)),
-                // Строка, которой не должно было появиться: не роняем весь
-                // список из-за одной битой записи, но говорим о ней громко.
+                // A row that should never have appeared: we do not drop the whole
+                // list over one broken record, but we say so loudly.
                 Err(msg) => tracing::error!(user = %id, %msg, "invalid login in the database"),
             }
         }
@@ -484,8 +484,8 @@ impl Store {
     }
 
     pub fn add(&self, user: UserId, password: &str, role: Role) -> Result<(), StoreError> {
-        // Хеширование — до захвата соединения: держать базу занятой десятки
-        // миллисекунд незачем.
+        // Hashing happens before taking the connection: there is no reason to keep
+        // the database busy for tens of milliseconds.
         let hash = hash_password(password)?;
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(|e| self.db(e))?;
@@ -494,18 +494,18 @@ impl Store {
         tx.commit().map_err(|e| self.db(e))
     }
 
-    /// Отказывает, если `role` — `admin`, а он уже есть: их ровно один, и
-    /// он главный.
+    /// Refuses when `role` is `admin` and one exists already: there is exactly one
+    /// of them, and they are in charge.
     ///
-    /// Явная проверка нужна там, где пишется новая строка (`add`,
-    /// `redeem_invite`): конфликт по partial unique index [`users_by_role`]
-    /// там неотличим от конфликта по занятому логину без разбора текста
-    /// ошибки SQLite, а на это полагаться не стоит. `set_role` меняет только
-    /// роль уже существующей строки, поэтому там конфликт однозначен, и
-    /// проверка не нужна — см. отлов `ConstraintViolation` там же.
+    /// The explicit check is needed where a new row is written (`add`,
+    /// `redeem_invite`): a conflict on the partial unique index [`users_by_role`]
+    /// is indistinguishable there from a conflict on a taken login without parsing
+    /// the SQLite error text, and that is not worth relying on. `set_role` changes
+    /// only the role of an existing row, so the conflict there is unambiguous and
+    /// no check is needed — see the `ConstraintViolation` catch there.
     ///
-    /// Сам индекс остаётся страховкой на гонку между этой проверкой и
-    /// записью в обоих случаях.
+    /// The index itself remains the insurance against a race between this check and
+    /// the write, in both cases.
     fn ensure_room_for_admin(&self, conn: &Connection, role: Role) -> Result<(), StoreError> {
         if !role.is_admin() {
             return Ok(());
@@ -537,11 +537,11 @@ impl Store {
         expect_one(changed, user)
     }
 
-    /// Меняет роль. Понижение всегда проходит; повышение до `admin` —
-    /// только если это тот же самый администратор (переназначение той же
-    /// роли — не второй админ) или админа пока нет вовсе: их ровно один.
-    /// Строка одна и та же, так что конфликт по [`users_by_role`]
-    /// однозначен — ни с чем, кроме второго админа, спутать нельзя.
+    /// Changes the role. A demotion always goes through; a promotion to `admin`
+    /// only when it is the same administrator (reassigning the same role is not a
+    /// second admin) or when there is no admin at all: there is exactly one.
+    /// The row is the same one, so a conflict on [`users_by_role`] is unambiguous —
+    /// it cannot be confused with anything but a second admin.
     pub fn set_role(&self, user: &UserId, role: Role) -> Result<(), StoreError> {
         let conn = self.lock();
         let changed = conn
@@ -578,9 +578,9 @@ impl Store {
         expect_one(changed, user)
     }
 
-    /// Считает argon2 **вне** блокировки: проверка пароля занимает десятки
-    /// миллисекунд, и держать на ней соединение — значит выстроить в очередь
-    /// вообще все запросы к базе.
+    /// Computes argon2 **outside** the lock: verifying a password takes tens of
+    /// milliseconds, and holding the connection through it would queue up every
+    /// single query to the database.
     pub fn verify(&self, user: &UserId, password: &str) -> Verdict {
         let record = match self.get(user) {
             Ok(record) => record,
@@ -592,8 +592,8 @@ impl Store {
 
         match record {
             Some(record) => {
-                // Пароль проверяется и у заблокированного: иначе по времени
-                // ответа видно, что такая учётная запись существует.
+                // The password is verified for a disabled user too: otherwise the
+                // response time would reveal that such an account exists.
                 let ok = verify_password(&record.password_hash, password);
                 match (ok, record.disabled) {
                     (true, false) => Verdict::Ok(Credentials {
@@ -605,18 +605,18 @@ impl Store {
                 }
             }
             None => {
-                // Считаем «вхолостую», чтобы по времени ответа нельзя было
-                // отличить несуществующего пользователя от неверного пароля.
+                // We compute a dummy hash so that the response time cannot tell a
+                // non-existent user from a wrong password.
                 let _ = verify_password(decoy_hash(), password);
                 Verdict::BadCredentials
             }
         }
     }
 
-    // ------------------------------------------------------- номера и контакты
+    // ------------------------------------------------------ numbers and contacts
 
-    /// Ставит или снимает собственный номер. `None` — снять: человек тут же
-    /// пропадает из справочника у всех, кто его добавил.
+    /// Sets or clears one's own number. `None` clears it: the person immediately
+    /// disappears from the directory of everyone who added them.
     pub fn set_phone(&self, user: &UserId, phone: Option<&Phone>) -> Result<(), StoreError> {
         let conn = self.lock();
         let changed = conn
@@ -625,15 +625,15 @@ impl Store {
                 params![user.as_str(), phone.map(Phone::as_str)],
             )
             .map_err(|err| match err.sqlite_error_code() {
-                // Чей это номер — не говорим: иначе по занятости номера можно
-                // проверять, зарегистрирован ли человек.
+                // We do not say whose number it is: otherwise a taken number could
+                // be used to check whether a person is registered.
                 Some(rusqlite::ErrorCode::ConstraintViolation) => StoreError::PhoneTaken,
                 _ => self.db(err),
             })?;
         expect_one(changed, user)
     }
 
-    /// Записная книжка целиком, в порядке добавления.
+    /// The whole address book, in the order things were added.
     pub fn contacts(&self, owner: &UserId) -> Result<Vec<Phone>, StoreError> {
         let conn = self.lock();
         let mut stmt = conn
@@ -646,14 +646,14 @@ impl Store {
             .collect()
     }
 
-    /// `false` — такой номер в книжке уже был. Повтор не ошибка: клиент может
-    /// добавлять номер из адресной книги телефона, не сверяясь со списком.
+    /// `false` means the number was in the book already. A repeat is not an error:
+    /// the client may add a number from the phone's address book without checking.
     pub fn add_contact(&self, owner: &UserId, phone: &Phone) -> Result<bool, StoreError> {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(|e| self.db(e))?;
 
-        // Считаем в той же транзакции, что и вставляем: иначе два
-        // одновременных запроса пролезут мимо предела.
+        // We count in the same transaction as we insert: otherwise two concurrent
+        // requests slip past the limit.
         let count: i64 = tx
             .query_row(
                 "SELECT count(*) FROM contacts WHERE owner = ?1",
@@ -670,8 +670,8 @@ impl Store {
                 "INSERT OR IGNORE INTO contacts (owner, phone, created_at) VALUES (?1, ?2, ?3)",
                 params![owner.as_str(), phone.as_str(), now_unix() as i64],
             )
-            // `OR IGNORE` гасит повтор ключа, но не внешний ключ: сюда
-            // доходит только «такой учётки нет».
+            // `OR IGNORE` swallows a duplicate key but not a foreign key: only
+            // "no such account" reaches this point.
             .map_err(|_| StoreError::NoSuchUser {
                 user: owner.to_string(),
             })?;
@@ -679,7 +679,7 @@ impl Store {
         Ok(added > 0)
     }
 
-    /// `false` — такого номера в книжке и не было.
+    /// `false` means the number was not in the book to begin with.
     pub fn remove_contact(&self, owner: &UserId, phone: &Phone) -> Result<bool, StoreError> {
         let conn = self.lock();
         conn.execute(
@@ -690,13 +690,13 @@ impl Store {
         .map_err(|e| self.db(e))
     }
 
-    /// Справочник: кого `owner` видит и кому может звонить.
+    /// The directory: whom `owner` sees and can call.
     ///
-    /// Видимость **взаимная** — я добавил его номер, и он добавил мой.
-    /// Односторонней связи не бывает: иначе любой, кто где-то раздобыл номер,
-    /// попадал бы в чужой список без согласия хозяина. Из этого же следует,
-    /// что человек без собственного номера не виден никому и не видит никого:
-    /// добавить его номер попросту некому.
+    /// Visibility is **mutual** — I added their number and they added mine.
+    /// There is no one-way link: otherwise anyone who got hold of a number would
+    /// end up in somebody's list without their consent. It follows that a person
+    /// without a number of their own sees nobody and is seen by nobody: there is
+    /// simply no number of theirs to add.
     pub fn mutual(&self, owner: &UserId) -> Result<Vec<(UserId, Phone)>, StoreError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(MUTUAL_SQL).map_err(|e| self.db(e))?;
@@ -717,9 +717,9 @@ impl Store {
         Ok(peers)
     }
 
-    /// То же правило для одной пары — проверка перед `invite`. Отдельным
-    /// запросом, а не поиском в [`Store::mutual`]: он бы вытащил всю книжку
-    /// ради одного «да».
+    /// The same rule for a single pair — the check before an `invite`. A separate
+    /// query rather than a search in [`Store::mutual`]: that would pull the whole
+    /// book out for a single "yes".
     pub fn sees(&self, from: &UserId, to: &UserId) -> Result<bool, StoreError> {
         let conn = self.lock();
         conn.query_row(SEES_SQL, params![from.as_str(), to.as_str()], |row| {
@@ -730,14 +730,14 @@ impl Store {
         .map_err(|e| self.db(e))
     }
 
-    // ----------------------------------------------------------- push-токены
+    // ----------------------------------------------------------- push tokens
 
-    /// Привязывает push-токен к учётной записи (§14).
+    /// Binds a push token to an account (§14).
     ///
-    /// Токен — первичный ключ, и повторная регистрация **переносит** его на
-    /// новую учётку, а не заводит вторую строку: иначе после входа другого
-    /// человека на том же телефоне будильники приходили бы обоим, и один
-    /// узнавал бы о звонках другого.
+    /// The token is the primary key, and re-registering **moves** it to the new
+    /// account instead of creating a second row: otherwise, once another person
+    /// signs in on the same phone, wake-ups would arrive for both, and one would
+    /// learn about the other's calls.
     pub fn set_push_token(
         &self,
         user: &UserId,
@@ -754,14 +754,14 @@ impl Store {
              ON CONFLICT(token) DO UPDATE SET user_id = ?2, platform = ?3, updated_at = ?4",
             params![token, user.as_str(), platform.as_str(), now],
         )
-        // Единственное ограничение, которое здесь может сработать, — внешний
-        // ключ: конфликт по самому токену разбирается выше, в `ON CONFLICT`.
+        // The only constraint that can fire here is the foreign key: a conflict on
+        // the token itself is handled above, in `ON CONFLICT`.
         .map_err(|_| StoreError::NoSuchUser {
             user: user.to_string(),
         })?;
 
-        // Вытеснение лишних — в той же транзакции, что и вставка: иначе две
-        // одновременные регистрации оставят за пределом больше, чем нужно.
+        // Evicting the extras happens in the same transaction as the insert:
+        // otherwise two concurrent registrations leave more than the cap allows.
         tx.execute(
             "DELETE FROM push_tokens
               WHERE user_id = ?1
@@ -777,11 +777,11 @@ impl Store {
         Ok(())
     }
 
-    /// Снимает токен при выходе из учётной записи. `false` — такого токена за
-    /// этой учёткой не числилось; для ручки это не ошибка.
+    /// Removes the token on sign-out. `false` means no such token was listed under
+    /// this account; for the endpoint that is not an error.
     ///
-    /// Учётка в условии обязательна: иначе чужой токен снимался бы по одному
-    /// его знанию, а это готовый способ заглушить чужой телефон.
+    /// The account in the condition is mandatory: otherwise somebody else's token
+    /// could be removed by knowing it alone — a ready way to silence their phone.
     pub fn delete_push_token(&self, user: &UserId, token: &str) -> Result<bool, StoreError> {
         let conn = self.lock();
         conn.execute(
@@ -792,8 +792,8 @@ impl Store {
         .map_err(|e| self.db(e))
     }
 
-    /// Забыть токен по слову самого FCM (`UNREGISTERED`): приложение снесли
-    /// или переустановили, и владельца у токена больше нет.
+    /// Forget a token on FCM's own word (`UNREGISTERED`): the app was removed or
+    /// reinstalled, and the token has no owner any more.
     pub fn forget_push_token(&self, token: &str) -> Result<bool, StoreError> {
         let conn = self.lock();
         conn.execute("DELETE FROM push_tokens WHERE token = ?1", params![token])
@@ -801,8 +801,8 @@ impl Store {
             .map_err(|e| self.db(e))
     }
 
-    /// Все устройства абонента, свежие сверху: если будильник дойдёт только до
-    /// одного, пусть это будет тот, которым пользовались последним.
+    /// Every device of a subscriber, freshest first: if the wake-up reaches only
+    /// one, let it be the one used most recently.
     pub fn push_tokens(&self, user: &UserId) -> Result<Vec<String>, StoreError> {
         let conn = self.lock();
         let mut stmt = conn
@@ -817,9 +817,9 @@ impl Store {
         rows.map(|row| row.map_err(|e| self.db(e))).collect()
     }
 
-    /// Есть ли кого будить. Отдельным запросом, а не длиной [`Store::push_tokens`]:
-    /// это спрашивают на каждом `invite` офлайн-абоненту, а нужен только ответ
-    /// «да/нет».
+    /// Is there anyone to wake. A separate query rather than the length of
+    /// [`Store::push_tokens`]: this is asked on every `invite` to an offline
+    /// subscriber, and only a yes/no answer is needed.
     pub fn has_push_tokens(&self, user: &UserId) -> Result<bool, StoreError> {
         let conn = self.lock();
         conn.query_row(
@@ -832,11 +832,11 @@ impl Store {
         .map_err(|e| self.db(e))
     }
 
-    // ------------------------------------------------------------ приглашения
+    // ----------------------------------------------------------------- invites
 
-    /// Возвращает **сам токен** — он больше нигде не сохраняется, в базу
-    /// уходит только его хеш. Не показать его администратору сразу означает
-    /// потерять приглашение.
+    /// Returns **the token itself** — it is stored nowhere else, only its hash goes
+    /// into the database. Not showing it to the administrator right away means
+    /// losing the invite.
     pub fn create_invite(
         &self,
         by: &UserId,
@@ -844,14 +844,14 @@ impl Store {
         ttl_secs: u64,
     ) -> Result<String, StoreError> {
         let conn = self.lock();
-        // Отказать здесь дешевле, чем выпустить ссылку, которая всё равно
-        // не погасится на редемпшене: админ уже есть, и он ровно один.
+        // Refusing here is cheaper than issuing a link that would not be redeemed
+        // anyway: an admin exists already, and there is exactly one.
         self.ensure_room_for_admin(&conn, role)?;
 
         let now = now_unix();
         let token = crate::secrets::generate();
 
-        // Заодно подчищаем историю: отработавшие приглашения не нужны вечно.
+        // We tidy the history while we are here: spent invites are not needed forever.
         conn.execute(
             "DELETE FROM invites
               WHERE (used_at IS NOT NULL AND used_at < ?1)
@@ -890,7 +890,7 @@ impl Store {
             .map_err(|e| self.db(e))
     }
 
-    /// Отзыв по короткому идентификатору из `invite list`.
+    /// Revocation by the short identifier from `invite list`.
     pub fn revoke_invite(&self, prefix: &str) -> Result<String, StoreError> {
         let conn = self.lock();
         let mut stmt = conn
@@ -920,8 +920,8 @@ impl Store {
         Ok(id)
     }
 
-    /// Состояние приглашения без его погашения — чтобы показать форму
-    /// регистрации или сразу сказать «ссылка больше не действует».
+    /// The state of an invite without redeeming it — so as to show the registration
+    /// form or say right away that "the link is no longer valid".
     pub fn check_invite(&self, token: &str) -> Result<InviteRecord, StoreError> {
         let invite = {
             let conn = self.lock();
@@ -932,11 +932,11 @@ impl Store {
         Ok(invite)
     }
 
-    /// Регистрация по приглашению.
+    /// Registration by invite.
     ///
-    /// Дешёвые проверки идут до argon2, а запись — одной транзакцией с
-    /// **повторной** проверкой приглашения: двое, открывших одну ссылку
-    /// одновременно, не должны зарегистрироваться оба.
+    /// The cheap checks run before argon2, and the write is a single transaction
+    /// with a **repeated** invite check: two people who opened the same link at
+    /// the same time must not both get registered.
     pub fn redeem_invite(
         &self,
         token: &str,
@@ -961,9 +961,9 @@ impl Store {
             .map_err(|e| self.db(e))?
             .ok_or(StoreError::NoSuchInvite { id: String::new() })?;
         invite.usable(now)?;
-        // Приглашение могли выпустить, пока админ ещё не появился — если он
-        // тем временем завёлся другим путём, роль `admin` из ссылки больше
-        // не выдаём: их всё ещё ровно один.
+        // The invite could have been issued while no admin existed yet — if one
+        // appeared by another route meanwhile, the `admin` role from the link is
+        // no longer granted: there is still exactly one.
         self.ensure_room_for_admin(&tx, invite.role)?;
 
         insert_user(&tx, &login, &hash, invite.role).map_err(|err| self.on_insert(err, &login))?;
@@ -1004,19 +1004,19 @@ CREATE TABLE IF NOT EXISTS users (
     phone            TEXT
 );
 
--- Номер принадлежит одной учётке: иначе «позвонить по номеру» перестало бы
--- быть однозначным, а чужой номер работал бы как способ подсмотреть контакты.
+-- A number belongs to one account: otherwise "call this number" would stop being
+-- unambiguous, and somebody else's number would be a way to peek at contacts.
 CREATE UNIQUE INDEX IF NOT EXISTS users_by_phone ON users (phone) WHERE phone IS NOT NULL;
 
--- Админ ровно один: тот же приём, что и с номером. Явные проверки в
--- `add`/`set_role`/`create_invite`/`redeem_invite` дают внятное сообщение
--- об ошибке; индекс — гарантия на случай гонки между процессами, которую
--- проверкой из кода не закрыть.
+-- Exactly one admin: the same trick as with the number. The explicit checks in
+-- `add`/`set_role`/`create_invite`/`redeem_invite` give a clear error message;
+-- the index is the guarantee against a race between processes, which no check in
+-- code can close.
 CREATE UNIQUE INDEX IF NOT EXISTS users_by_role ON users (role) WHERE role = 'admin';
 
--- Записная книжка: чьи номера человек к себе добавил. Номер, за которым ещё
--- нет учётки, — тоже нормальная запись: абонент может зарегистрироваться
--- позже, и связь появится сама.
+-- The address book: whose numbers a person added. A number with no account behind
+-- it yet is a perfectly normal record: the subscriber may register later, and the
+-- link appears by itself.
 CREATE TABLE IF NOT EXISTS contacts (
     owner      TEXT    NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
     phone      TEXT    NOT NULL,
@@ -1039,9 +1039,9 @@ CREATE TABLE IF NOT EXISTS invites (
 
 CREATE INDEX IF NOT EXISTS invites_by_created ON invites (created_at DESC);
 
--- §14: куда слать будильник, когда абонент офлайн. Токен — первичный ключ:
--- он принадлежит устройству, и на одном устройстве в один момент времени
--- работает одна учётная запись. Учётку удалили — будить больше некого.
+-- §14: where to send the wake-up when the subscriber is offline. The token is the
+-- primary key: it belongs to the device, and one device runs one account at a
+-- time. Once the account is deleted there is nobody left to wake.
 CREATE TABLE IF NOT EXISTS push_tokens (
     token      TEXT    PRIMARY KEY,
     user_id    TEXT    NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
@@ -1053,9 +1053,9 @@ CREATE TABLE IF NOT EXISTS push_tokens (
 CREATE INDEX IF NOT EXISTS push_tokens_by_user ON push_tokens (user_id);
 "#;
 
-/// Взаимные контакты: у меня есть его номер, у него — мой. Свой номер
-/// подставляется подзапросом, и если он не задан, `= NULL` не совпадёт
-/// ни с чем — пустой справочник получается сам, без отдельной ветки.
+/// Mutual contacts: I have their number, they have mine. One's own number is
+/// substituted by a subquery, and when it is unset `= NULL` matches nothing —
+/// an empty directory falls out on its own, with no separate branch.
 const MUTUAL_SQL: &str = r#"
 SELECT peer.user_id, peer.phone
   FROM users peer
@@ -1066,7 +1066,7 @@ SELECT peer.user_id, peer.phone
  ORDER BY peer.user_id
 "#;
 
-/// То же правило для пары `?1` → `?2`.
+/// The same rule for the pair `?1` → `?2`.
 const SEES_SQL: &str = r#"
 SELECT 1
   FROM users me, users peer
@@ -1103,7 +1103,7 @@ fn expect_one(changed: usize, user: &UserId) -> Result<(), StoreError> {
     }
 }
 
-// --------------------------------------------------------------------- пароли
+// ------------------------------------------------------------------ passwords
 
 pub fn hash_password(password: &str) -> Result<String, StoreError> {
     check_password(password)?;
@@ -1140,7 +1140,7 @@ pub fn check_password(password: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Хеш-пустышка для выравнивания времени ответа на неизвестный логин.
+/// A dummy hash to even out the response time for an unknown login.
 fn decoy_hash() -> &'static str {
     static DECOY: OnceLock<String> = OnceLock::new();
     DECOY.get_or_init(|| {
@@ -1149,7 +1149,7 @@ fn decoy_hash() -> &'static str {
     })
 }
 
-// ------------------------------------------------------------------ служебное
+// ---------------------------------------------------------------- housekeeping
 
 pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
@@ -1158,7 +1158,7 @@ pub(crate) fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Создаёт пустой файл с правами 0600 до того, как SQLite его откроет.
+/// Creates an empty file with mode 0600 before SQLite opens it.
 fn create_private_file(path: &Path) -> Result<(), StoreError> {
     let io = |source| StoreError::Io {
         path: path.display().to_string(),

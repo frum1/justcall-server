@@ -1,59 +1,64 @@
-//! Секреты, которых не задали: генерация при первом запуске.
+//! Secrets nobody set: generating them on the first start.
 //!
-//! Требовать придумать `JWT_SECRET` только чтобы поднять сервер — плохой обмен:
-//! на практике это кончается копипастой из примера, то есть общеизвестным
-//! ключом. Поэтому недостающий секрет генерируется сам.
+//! Demanding a made-up `JWT_SECRET` just to get the server up is a bad trade:
+//! in practice it ends in a copy-paste from the example, i.e. a key everybody
+//! knows. So a missing secret generates itself.
 //!
-//! Секрет при этом **дописывается в env-файл**, а не живёт в памяти процесса.
-//! Иначе каждый перезапуск менял бы ключ подписи и обесценивал все выданные
-//! токены, а сгенерированный `TURN_SECRET` вообще неоткуда было бы взять,
-//! чтобы прописать его в coturn.
+//! The secret is then **appended to the env file** rather than kept in memory.
+//! Otherwise every restart would change the signing key and invalidate every
+//! issued token, and there would be nowhere to read a generated `TURN_SECRET`
+//! from in order to hand it to coturn.
 //!
-//! Сами значения не логируются никогда (§8, §13) — только факт генерации.
+//! A docker install never gets that far: `install.sh` generates the secrets
+//! before the first start — coturn reads them from the same `.env`.
+//!
+//! The values themselves are never logged (§8, §13) — only the fact of it.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
-// Источник случайности берём из зависимости argon2: тянуть ради 32 байт
-// отдельный крейт незачем.
+// The randomness comes from the argon2 dependency: pulling in a separate crate
+// for 32 bytes is not worth it.
 use argon2::password_hash::rand_core::{OsRng, RngCore};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-/// 256 бит: норма и для HS256, и для `static-auth-secret` coturn.
+/// 256 bits: the norm both for HS256 and for coturn's `static-auth-secret`.
 const SECRET_BYTES: usize = 32;
 
-/// Криптостойкий секрет в виде строки, пригодной для env-файла.
+/// A cryptographically strong secret as a string fit for an env file.
 pub fn generate() -> String {
     let mut buf = [0u8; SECRET_BYTES];
     OsRng.fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
-/// Сообщает о сгенерированных секретах и пытается их сохранить.
+/// Reports the generated secrets and tries to save them.
 ///
-/// Неудача сохранения — не повод не стартовать: сервер работоспособен, просто
-/// секрет живёт до перезапуска. Об этом говорится прямо.
+/// A failed save is no reason not to start: the server works, the secret just
+/// lives until the next restart. That is said out loud.
 pub fn announce_and_persist(env_file: Option<&Path>, generated: &[(&'static str, String)]) {
     for (key, _) in generated {
         match *key {
             "TURN_SECRET" => tracing::warn!(
-                "TURN_SECRET не задан — сгенерирован. Пропишите то же значение \
-                 в turnserver.conf (static-auth-secret), иначе coturn отвергнет \
-                 креды и запасной путь для медиа работать не будет"
+                "TURN_SECRET was not set and has been generated. coturn needs the \
+                 same secret: with docker it reads it from this very .env (restart \
+                 the stack), on a manual install it is static-auth-secret in \
+                 turnserver.conf. While the two differ, coturn rejects the \
+                 credentials and media has no fallback path"
             ),
-            "JWT_SECRET" => tracing::warn!("JWT_SECRET не задан — сгенерирован"),
-            other => tracing::warn!(key = other, "секрет не задан — сгенерирован"),
+            "JWT_SECRET" => tracing::warn!("JWT_SECRET was not set and has been generated"),
+            other => tracing::warn!(key = other, "secret was not set and has been generated"),
         }
     }
 
     let Some(path) = env_file else {
-        // dotenvy не нашёл файла и не сказал, где его искать.
+        // dotenvy found no file and did not say where to look for one.
         tracing::error!(
-            "сгенерированные секреты негде сохранить: env-файл не найден. \
-             Задайте их через окружение, иначе после перезапуска все выданные \
-             токены станут недействительными"
+            "nowhere to save the generated secrets: no env file was found. Set \
+             them through the environment, otherwise every issued token becomes \
+             invalid after a restart"
         );
         return;
     };
@@ -62,21 +67,21 @@ pub fn announce_and_persist(env_file: Option<&Path>, generated: &[(&'static str,
         Ok(()) => tracing::info!(
             path = %path.display(),
             keys = generated.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", "),
-            "сгенерированные секреты записаны"
+            "generated secrets written"
         ),
         Err(err) => tracing::error!(
             path = %path.display(), %err,
-            "не удалось сохранить сгенерированные секреты: после перезапуска \
-             ключ подписи сменится и все выданные токены станут недействительными"
+            "could not save the generated secrets: after a restart the signing \
+             key changes and every issued token becomes invalid"
         ),
     }
 }
 
-/// Дописывает `KEY=value` в конец env-файла, создавая его при необходимости.
+/// Appends `KEY=value` to the end of the env file, creating it if needed.
 pub fn persist(env_file: &Path, entries: &[(&'static str, String)]) -> io::Result<()> {
     let existing = fs::read(env_file);
     let is_new = existing.is_err();
-    // Файл без завершающего перевода строки склеил бы наш ключ с чужой строкой.
+    // A file with no trailing newline would run our key into someone else's line.
     let needs_newline = existing
         .as_ref()
         .is_ok_and(|bytes| !bytes.is_empty() && !bytes.ends_with(b"\n"));
@@ -88,14 +93,14 @@ pub fn persist(env_file: &Path, entries: &[(&'static str, String)]) -> io::Resul
     if needs_newline {
         file.write_all(b"\n")?;
     }
-    file.write_all("\n# Сгенерировано автоматически при первом запуске.\n".as_bytes())?;
+    file.write_all("\n# Generated automatically on the first start.\n".as_bytes())?;
     for (key, value) in entries {
         writeln!(file, "{key}={value}")?;
     }
     file.sync_all()?;
 
-    // Права ужимаем только у файла, который создали сами: у чужого это решение
-    // владельца, а не наше.
+    // We tighten permissions only on a file we created ourselves: on someone
+    // else's that is the owner's call, not ours.
     if is_new {
         restrict_permissions(env_file)?;
     }

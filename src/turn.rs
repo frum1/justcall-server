@@ -1,6 +1,6 @@
-//! §8: эфемерные креды для coturn по схеме `use-auth-secret`.
+//! §8: ephemeral credentials for coturn, the `use-auth-secret` scheme.
 //!
-//! `TURN_SECRET` не покидает этот модуль и никогда не попадает в логи.
+//! `TURN_SECRET` never leaves this module and never reaches the logs.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

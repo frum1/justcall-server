@@ -1,8 +1,8 @@
-//! Сигналинг-сервер звонилки. Только сигналинг: медиа идёт мимо сервера.
+//! Signalling server for a calling app. Signalling only: media goes around it.
 //!
-//! Крейт собирается как библиотека, чтобы её делили два бинарника: `justcall`
-//! (сервер) и `justcallctl` (администрирование). Общее у них — хранилище
-//! пользователей, правила логина и конфигурация.
+//! The crate is built as a library so two binaries can share it: `justcall`
+//! (the server) and `justcallctl` (administration). What they share is the
+//! user store, the sign-in rules and the configuration.
 
 pub mod api;
 pub mod auth;
@@ -31,7 +31,7 @@ pub struct AppState {
     pub users: Arc<Store>,
     pub registry: Arc<Registry>,
     pub limiter: Arc<AttemptLimiter>,
-    /// Ограничитель одновременных argon2: см. `api::hashing`.
+    /// Limiter for concurrent argon2 hashes: see `api::hashing`.
     pub hashing: Arc<Semaphore>,
 }
 

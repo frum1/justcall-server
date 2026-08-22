@@ -1,0 +1,16 @@
+/target
+/.git
+/.env
+/users.db
+/users.db-wal
+/users.db-shm
+/users.json
+/users.json.imported
+/firebase.json
+/data
+/caddy_data
+/caddy_config
+*.md
+/install.sh
+/docker-compose.yml
+/Caddyfile

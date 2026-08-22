@@ -1,9 +1,9 @@
-//! §4: единственное место, которое превращает запрос в [`UserId`].
+//! §4: the single place that turns a request into a [`UserId`].
 //!
-//! Токен — JWT (HS256), подписанный `JWT_SECRET`. Он самодостаточен: чтобы
-//! проверить подпись и срок, ходить в хранилище не нужно. В хранилище мы всё
-//! же заглядываем — иначе заблокированный пользователь работал бы до конца
-//! срока своего токена.
+//! The token is a JWT (HS256) signed with `JWT_SECRET`. It is self-contained:
+//! checking the signature and the expiry needs no store lookup. We do look into
+//! the store anyway — otherwise a blocked user would keep working until their
+//! token ran out.
 
 use std::fmt;
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use crate::config::Config;
 use crate::errors::AuthError;
 use crate::store::{Credentials, Role, Store};
 
-/// Идентификатор пользователя, он же логин: `[a-z0-9_-]{3,32}` (§2).
+/// The user identifier, also the login: `[a-z0-9_-]{3,32}` (§2).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct UserId(String);
@@ -44,14 +44,14 @@ impl UserId {
 }
 
 impl fmt::Display for UserId {
-    /// Через `pad`, а не `write_str`: иначе `{:<24}` в табличном выводе
-    /// `justcallctl` молча не работает.
+    /// Through `pad`, not `write_str`: otherwise `{:<24}` in the table output of
+    /// `justcallctl` silently does nothing.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.pad(&self.0)
     }
 }
 
-/// Невалидный `to` в `invite` отсекается ещё на разборе JSON → `bad_request`.
+/// An invalid `to` in `invite` is rejected while parsing JSON → `bad_request`.
 impl<'de> Deserialize<'de> for UserId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -63,21 +63,21 @@ impl<'de> Deserialize<'de> for UserId {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
-    /// Логин он же `UserId`.
+    /// The login, i.e. the `UserId`.
     pub sub: String,
     pub role: Role,
-    /// Версия пароля на момент выдачи. Не совпала с хранилищем — пароль
-    /// сменили, токен недействителен. У токенов, выданных до появления поля,
-    /// его нет: `default` = 0 совпадает со старыми записями в хранилище.
+    /// The password version at issue time. A mismatch with the store means the
+    /// password was changed and the token is void. Tokens issued before the field
+    /// existed have none: `default` = 0 matches the old records in the store.
     #[serde(default)]
     pub pv: u64,
-    /// Выпущен, unix-время.
+    /// Issued at, unix time.
     pub iat: u64,
-    /// Истекает, unix-время. Проверяется библиотекой.
+    /// Expires at, unix time. Checked by the library.
     pub exp: u64,
 }
 
-/// Кто пришёл.
+/// Who came in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub user: UserId,
@@ -100,7 +100,7 @@ impl Identity {
     }
 }
 
-/// Возвращает токен и его срок жизни в секундах.
+/// Returns the token and its lifetime in seconds.
 pub fn issue(
     cfg: &Config,
     user: &UserId,
@@ -126,7 +126,7 @@ pub fn issue(
     Ok((token, cfg.jwt_ttl_secs))
 }
 
-/// Только подпись и срок. Существование пользователя проверяет [`identify`].
+/// Signature and expiry only. [`identify`] is what checks the user exists.
 pub fn verify(cfg: &Config, token: &str) -> Result<Claims, AuthError> {
     let mut validation = Validation::new(Algorithm::HS256);
     validation.set_required_spec_claims(&["exp", "sub"]);
@@ -145,7 +145,7 @@ pub fn verify(cfg: &Config, token: &str) -> Result<Claims, AuthError> {
     })
 }
 
-/// Полный путь: токен → подпись → хранилище → [`Identity`].
+/// The full path: token → signature → store → [`Identity`].
 pub fn identify(cfg: &Config, store: &Arc<Store>, token: &str) -> Result<Identity, AuthError> {
     let claims = verify(cfg, token)?;
     let user = UserId::new(claims.sub).map_err(|_| AuthError::InvalidToken)?;
@@ -156,17 +156,17 @@ pub fn identify(cfg: &Config, store: &Arc<Store>, token: &str) -> Result<Identit
     })?;
 
     match record {
-        // Пользователь удалён после выдачи токена.
+        // The user was deleted after the token was issued.
         None => Err(AuthError::InvalidToken),
         Some(record) if record.disabled => Err(AuthError::Disabled),
-        // Пароль сменили после выдачи токена — значит, старые сессии
-        // недействительны. Без этого смена утёкшего пароля не давала бы
-        // ничего до конца срока жизни токена.
+        // The password changed after the token was issued — so the old sessions
+        // are void. Without this, changing a leaked password would achieve
+        // nothing until the token expired.
         Some(record) if claims.pv != record.password_version => Err(AuthError::Expired),
         Some(record) => Ok(Identity {
             user,
-            // Роль берётся из хранилища, а не из токена: понижение прав
-            // обязано действовать сразу.
+            // The role comes from the store, not from the token: a demotion has
+            // to take effect immediately.
             credentials: Credentials {
                 role: record.role,
                 password_version: record.password_version,
@@ -175,8 +175,8 @@ pub fn identify(cfg: &Config, store: &Arc<Store>, token: &str) -> Result<Identit
     }
 }
 
-/// Токен берётся из `Authorization: Bearer <token>`, либо — для отладки из
-/// браузера, который не умеет ставить заголовки на WebSocket — из `?token=`.
+/// The token comes from `Authorization: Bearer <token>`, or — for debugging from
+/// a browser, which cannot set headers on a WebSocket — from `?token=`.
 pub fn bearer<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Option<&'a str> {
     headers
         .get(AUTHORIZATION)
@@ -187,13 +187,13 @@ pub fn bearer<'a>(headers: &'a HeaderMap, query_token: Option<&'a str>) -> Optio
         .or_else(|| query_token.map(str::trim).filter(|t| !t.is_empty()))
 }
 
-/// Аутентификация запроса.
+/// Authenticating a request.
 ///
-/// Асинхронная, потому что [`identify`] читает SQLite: соединение одно, под
-/// мьютексом, и при занятой базе ожидание доходит до `BUSY_TIMEOUT`. На
-/// рабочем потоке рантайма это встаёт поперёк всех остальных соединений
-/// сразу, а ходит сюда каждый запрос — поэтому чтение уезжает в блокирующий
-/// пул целиком, вместе с проверкой подписи.
+/// Async because [`identify`] reads SQLite: there is one connection, behind a
+/// mutex, and on a busy database the wait reaches `BUSY_TIMEOUT`. On a runtime
+/// worker thread that would block every other connection at once, and every
+/// request comes through here — so the read moves to the blocking pool as a
+/// whole, signature check included.
 pub async fn authenticate(
     cfg: &Arc<Config>,
     store: &Arc<Store>,

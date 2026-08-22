@@ -1,0 +1,59 @@
+# Builds the server image on every push to main and publishes it to GHCR as
+# ghcr.io/<owner>/justcall-server — the same tag docker-compose.yml pulls, so a
+# merge to main is all it takes for `install.sh` (or a plain `compose pull`) to
+# hand out the new build.
+name: docker
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  # Pull requests build but never push: a fork must not be able to publish.
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/justcall-server
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          # `latest` moves with main; the sha tag is what a rollback pins to.
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=long
+            type=ref,event=tag
+            type=ref,event=pr
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # The cargo build is the whole cost of this image; without a cache
+          # every push recompiles the dependency tree from scratch.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

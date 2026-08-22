@@ -1,41 +1,94 @@
-# Боевая установка
+# Production install
 
-Сервер не умеет TLS и не должен: снаружи стоит обратный прокси, `justcall`
-слушает loopback. Всё остальное в этом документе — следствие двух вопросов:
-что видно из сети и до чего дотягивается процесс.
+The server speaks no TLS and should not: a reverse proxy stands in front of it
+and `justcall` listens on loopback. Everything else in this document follows
+from two questions: what is visible from the network, and how far the process
+can reach.
 
-Порядок такой: сначала [чек-лист](#чек-лист-перед-выкаткой), потом конфиги.
+There are two ways to deploy: [docker compose](#docker) — one command, three
+containers, nothing built by hand — or the manual install below (systemd, your
+own coturn, your own Caddy). Docker is simpler to start with; a manual install
+gives more control over every piece.
 
-## Чек-лист перед выкаткой
+## Docker
 
-- [ ] `chmod 600 .env` — в нём `JWT_SECRET`, а по нему подделывается токен
-      с любой ролью, и `FCM_PRIVATE_KEY`, если настроены пуши: по этому ключу
-      шлют уведомления от имени вашего приложения. Сервер предупреждает при
-      старте, если файл читают другие;
-- [ ] `BIND_ADDR=127.0.0.1:8080` — иначе порт доступен в обход прокси, то есть
-      по plain HTTP;
-- [ ] `DEBUG_UI` не задан или `false`;
-- [ ] `/admin/*` закрыт на прокси (см. Caddyfile ниже);
-- [ ] в `turnserver.conf` прописаны `denied-peer-ip` для приватных сетей;
-- [ ] `TURN_SECRET` в `.env` и `static-auth-secret` в `turnserver.conf`
-      совпадают;
-- [ ] `PUBLIC_URL` — реальный внешний адрес: из него собираются ссылки-приглашения;
-- [ ] `users.db` лежит в каталоге состояния сервиса, а не в распакованном
-      архиве с бинарником;
-- [ ] проверено, что `curl https://<хост>/healthz` отдаёт `{"status":"ok"}`
-      и **ничего больше**.
+It installs with a single command, with no need to clone the repository:
 
-## Обратный прокси (Caddy)
+```sh
+curl -fsSL https://raw.githubusercontent.com/frum1/justcall-server/main/install.sh \
+  | sudo sh -s -- call.example.com
+```
 
-TLS, лимиты и отсечение админского API — здесь. Сам сервер про TLS не знает.
+[install.sh](install.sh) fetches `docker-compose.yml` and `Caddyfile` into
+`/opt/justcall` (the `--dir` option changes the directory), writes an `.env`
+with the domain and two generated secrets, starts the containers and creates the
+first administrator. Running it again is an upgrade: the images are pulled anew,
+`.env` and the database stay as they were.
+
+There are three containers: `app` (the server itself, which does not face
+outwards at all — its port is not published and only Caddy reaches it over the
+internal network), `caddy` (the only one listening on 80/443, obtaining the
+Let's Encrypt certificate itself) and `coturn` (the TURN relay, in the host's
+network namespace — because of the relay port range).
+
+The same thing by hand: put `docker-compose.yml`, `Caddyfile` and an `.env` with
+`DOMAIN`, `TURN_SECRET`, `JWT_SECRET` next to each other and run
+`docker compose up -d`.
+
+Where things live:
+
+| | |
+|---|---|
+| `.env` | the domain and the secrets, mode `0600` |
+| the `justcall_data` volume | `users.db`. Backup: `docker compose cp app:/data/users.db ./users.db.bak` |
+| the `caddy_data` volume | Caddy's certificates |
+
+There is no separate `turnserver.conf`: coturn is configured by arguments right
+in `docker-compose.yml`, with the domain and the secret substituted from `.env`.
+It used to be a second file holding a copy of the same secret, and the two drifted
+apart silently.
+
+Check: `curl https://<domain>/healthz` → `{"status":"ok"}`.
+
+Next comes the [checklist](#checklist-before-going-live) below: it applies to
+Docker too, except for the items about the systemd unit, a hand-written Caddyfile
+and `turnserver.conf` — those are replaced by `docker-compose.yml` and
+`Caddyfile`. And after that, the manual install for those Docker does not suit.
+
+## Checklist before going live
+
+- [ ] `chmod 600 .env` — it holds `JWT_SECRET`, and with it a token of any role
+      can be forged. The server warns at start if others can read the file;
+- [ ] `chmod 600 firebase.json` if push is configured: that key sends
+      notifications on behalf of your app. Checked the same way, at start;
+- [ ] `BIND_ADDR=127.0.0.1:8080` — otherwise the port is reachable bypassing the
+      proxy, i.e. over plain HTTP;
+- [ ] `DEBUG_UI` is unset or `false`;
+- [ ] `/admin/*` is closed off at the proxy (see the Caddyfile below);
+- [ ] coturn has `denied-peer-ip` set for the private networks (with Docker they
+      are already in `docker-compose.yml`, with a manual install in
+      `turnserver.conf`);
+- [ ] the server's `TURN_SECRET` and coturn's `static-auth-secret` are the same
+      value (with Docker it is one variable from `.env`, nothing to duplicate);
+- [ ] `DOMAIN` is the real external domain: the invite links and the TURN
+      addresses are built from it;
+- [ ] `users.db` lives in the service's state directory, not in the unpacked
+      archive next to the binary;
+- [ ] it has been verified that `curl https://<host>/healthz` returns
+      `{"status":"ok"}` and **nothing else**.
+
+## Reverse proxy (Caddy)
+
+TLS, rate limits and cutting off the admin API happen here. The server itself
+knows nothing about TLS.
 
 ```caddyfile
 call.example.com {
 	encode gzip
 
-	# Админское API не для интернета: оно отдаёт логины, номера телефонов
-	# и call_id, по совпадению которых видно, кто с кем разговаривает.
-	# `justcallctl calls/online/status` запускают с этой же машины.
+	# The admin API is not for the internet: it hands out logins, phone numbers
+	# and call_ids, and matching those up shows who is talking to whom.
+	# `justcallctl calls/online/status` is run from this very machine.
 	@admin path /admin/*
 	handle @admin {
 		@outside not remote_ip 127.0.0.1/32 ::1 10.0.0.0/8
@@ -43,9 +96,10 @@ call.example.com {
 		reverse_proxy 127.0.0.1:8080
 	}
 
-	# Вход и регистрация считают argon2 — их дешевле придержать здесь,
-	# чем на сервере: лимит попыток у сервера привязан к логину и
-	# ротацией логинов обходится, а этот — к адресу.
+	# Signing in and registering compute argon2 — holding them back here is
+	# cheaper than on the server: the server's attempt limit is tied to the
+	# login and is worked around by rotating logins, while this one is tied
+	# to the address.
 	@auth path /auth/login /invites/redeem /invites/check
 	handle @auth {
 		rate_limit {
@@ -67,8 +121,8 @@ call.example.com {
 		-Server
 	}
 
-	# Токен приглашения живёт в якоре ссылки и до сервера не доходит, но
-	# query-строки логировать всё равно незачем.
+	# An invite token lives in the link fragment and never reaches the server,
+	# but there is still no reason to log query strings.
 	log {
 		output file /var/log/caddy/justcall.log
 		format filter {
@@ -80,18 +134,19 @@ call.example.com {
 }
 ```
 
-`rate_limit` — из модуля [caddy-ratelimit](https://github.com/mholt/caddy-ratelimit),
-в стандартную сборку он не входит: `xcaddy build --with github.com/mholt/caddy-ratelimit`.
-Без него всё работает, но лимит остаётся только на логин.
+`rate_limit` comes from the [caddy-ratelimit](https://github.com/mholt/caddy-ratelimit)
+module, which is not in the standard build:
+`xcaddy build --with github.com/mholt/caddy-ratelimit`. Everything works without
+it, the limit just stays per-login only.
 
-WebSocket проксируется без дополнительной настройки: Caddy пропускает
-`Upgrade` сам. Проверьте только, что таймаут ответа не режет долгие
-соединения — по умолчанию не режет.
+WebSockets are proxied with no extra configuration: Caddy passes `Upgrade`
+through by itself. Just check that the response timeout does not cut long
+connections short — by default it does not.
 
 ## systemd
 
-Процессу нужны: чтение `.env`, чтение и запись `users.db`, сеть. Больше
-ничего, и это стоит закрепить в юните.
+The process needs: to read `.env`, to read and write `users.db`, and the
+network. Nothing else, and that is worth pinning down in the unit.
 
 ```ini
 [Unit]
@@ -105,15 +160,15 @@ WorkingDirectory=/etc/justcall
 User=justcall
 Group=justcall
 
-# users.db → /var/lib/justcall, каталог создаётся с правами 0700
+# users.db → /var/lib/justcall, the directory is created with mode 0700
 StateDirectory=justcall
 Environment=USERS_DB=/var/lib/justcall/users.db
 
 Restart=on-failure
 RestartSec=2
 
-# Секреты заданы явно (см. ниже), поэтому дописывать в .env нечего
-# и файловая система может быть только для чтения.
+# The secrets are set explicitly (see below), so there is nothing to append
+# to .env and the file system can stay read-only.
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -139,17 +194,18 @@ install -d -m 0750 -o justcall -g justcall /etc/justcall
 install -m 0600 -o justcall -g justcall .env /etc/justcall/.env
 ```
 
-**Задайте `JWT_SECRET` и `TURN_SECRET` в `.env` явно.** Сервер умеет
-генерировать недостающие и дописывать их в файл, но при `ProtectSystem=strict`
-запись не пройдёт: секрет останется жить до перезапуска, а после рестарта
-сменится — и все выданные токены станут недействительными. Сгенерировать:
+**Set `JWT_SECRET` and `TURN_SECRET` in `.env` explicitly.** The server can
+generate the missing ones and append them to the file, but with
+`ProtectSystem=strict` the write will not go through: the secret then lives until
+the next restart, and after it changes — invalidating every issued token. To
+generate one:
 
 ```sh
 head -c 32 /dev/urandom | base64 | tr -d '=' | tr '+/' '-_'
 ```
 
-`justcallctl user …` и `invite …` пишут в ту же базу и запускаются от того же
-пользователя:
+`justcallctl user …` and `invite …` write to the same database and run as the
+same user:
 
 ```sh
 sudo -u justcall USERS_DB=/var/lib/justcall/users.db justcallctl user add root --admin
@@ -157,26 +213,28 @@ sudo -u justcall USERS_DB=/var/lib/justcall/users.db justcallctl user add root -
 
 ## coturn
 
-Самый широкий доступ во всей системе выдаёт не сервер, а coturn. Любой
-вошедший получает в `ready` эфемерные креды на `TURN_TTL_SECS` и с ними может
-релеить трафик куда угодно — включая вашу приватную сеть и метадата-сервис
-облака. Ограничивается это только здесь.
+The widest access in the whole system is granted not by the server but by
+coturn. Anyone signed in receives ephemeral credentials in `ready`, valid for
+`TURN_TTL_SECS`, and with them can relay traffic anywhere — your private network
+and the cloud metadata service included. This is the only place that limits it.
+
+The relay has no TLS on purpose: DTLS-SRTP encrypts the media, and TURNS would
+add nothing to that but a certificate to store somewhere and renew in time. If
+the ports differ from 3478, set `TURN_URLS` in `.env` explicitly — by default the
+server hands clients `turn:<DOMAIN>:3478` over UDP and TCP.
 
 ```conf
 listening-port=3478
-tls-listening-port=443
 fingerprint
 
-# Тот же секрет, что TURN_SECRET в .env сервера.
+# The same secret as TURN_SECRET in the server's .env.
 use-auth-secret
-static-auth-secret=<то же значение, что TURN_SECRET>
+static-auth-secret=<the same value as TURN_SECRET>
 realm=call.example.com
 
-cert=/etc/letsencrypt/live/call.example.com/fullchain.pem
-pkey=/etc/letsencrypt/live/call.example.com/privkey.pem
-
-# Куда релеить НЕЛЬЗЯ. Без этих строк выданные креды — проход в локальную
-# сеть: 169.254.169.254 в облаке отдаёт учётные данные инстанса.
+# Where relaying is FORBIDDEN. Without these lines the credentials handed out
+# are a way into the local network: in a cloud, 169.254.169.254 serves the
+# instance credentials.
 denied-peer-ip=0.0.0.0-0.255.255.255
 denied-peer-ip=10.0.0.0-10.255.255.255
 denied-peer-ip=127.0.0.0-127.255.255.255
@@ -191,46 +249,48 @@ denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 no-multicast-peers
 no-tcp-relay
 
-# Потолки, чтобы релей не стал бесплатным транзитом.
+# Ceilings, so the relay does not become free transit.
 total-quota=100
 user-quota=6
 max-bps=256000
 
-# Интерфейс управления не нужен вовсе.
-no-cli
-
-# Если relay-адрес отличается от внешнего (NAT, облако):
-#external-ip=<внешний IP>/<внутренний IP>
+# If the relay address differs from the external one (NAT, cloud):
+#external-ip=<external IP>/<internal IP>
 ```
 
-Проверка, что coturn вообще отвечает: кнопка «Тест TURN» в отладочном клиенте
-(`DEBUG_UI=true`) — она единственная форсирует `relay`. Если звонки идут, а
-кнопка молчит, значит медиа ходит напрямую и запасного пути нет.
+To check that coturn answers at all: the "Test TURN" button in the debug client
+(`DEBUG_UI=true`) — it is the only thing that forces `relay`. If calls go
+through but the button stays silent, media is travelling directly and there is
+no fallback path.
 
-## Что остаётся открытым наружу
+## What stays open to the outside
 
-| Ручка                            | Аутентификация | Что отдаёт                       |
-| -------------------------------- | -------------- | -------------------------------- |
-| `GET /healthz`                   | нет            | `{"status":"ok"}`, больше ничего  |
-| `GET /i`                         | нет            | страницу регистрации по ссылке    |
-| `POST /invites/check`, `/redeem`  | токен из ссылки | состояние приглашения, учётку     |
-| `POST /auth/login`, `/refresh`   | пароль / токен | JWT                               |
-| остальное `/me/*`, `/users`, `/ws` | JWT           | только своё и свой справочник     |
-| `/admin/*`                       | JWT роли admin | **всё** — закрывается на прокси   |
+| Endpoint                          | Authentication  | What it serves                    |
+| --------------------------------- | --------------- | --------------------------------- |
+| `GET /healthz`                    | none            | `{"status":"ok"}`, nothing more    |
+| `GET /i`                          | none            | the registration page for a link   |
+| `POST /invites/check`, `/redeem`   | the link token  | the invite state, the account      |
+| `POST /auth/login`, `/refresh`    | password / token | a JWT                             |
+| the rest of `/me/*`, `/users`, `/ws` | JWT          | only your own data and directory   |
+| `/admin/*`                        | a JWT of role admin | **everything** — closed at the proxy |
 
-Исходящих соединений у сервера два, и оба — к Google, только если настроен
-FCM: `oauth2.googleapis.com` (обмен подписанного JWT на access-токен) и
-`fcm.googleapis.com` (собственно отправка). Если наружу процесс выпускается
-через фильтр, эти два хоста нужно разрешить, иначе будильники молча не дойдут:
-в логе будет `push failed`, а звонящий получит `ended{unreachable}`.
+The server makes two kinds of outgoing connections, both to Google and only when
+FCM is configured: `oauth2.googleapis.com` (trading a signed JWT for an access
+token) and `fcm.googleapis.com` (the sending itself). If the process goes out
+through a filter, those two hosts have to be allowed, otherwise the wake-ups
+silently fail to arrive: the log will show `push failed` and the caller will get
+`ended{unreachable}`.
 
-## Чего здесь нет
+## What is not here
 
-- **абсолютного срока сессии.** `/auth/refresh` продлевает токен по живому
-  токену, и угнанный токен продлевается сколько угодно, пока не сменят пароль
-  или не заблокируют учётку. Смена пароля (`justcallctl user passwd`) и
-  `user disable` обрывают все сессии немедленно — это и есть способ отзыва;
-- **лимита на TCP-соединения.** Сервер ограничивает время запроса, размер тела
-  и число одновременных argon2, но соединения считает прокси;
-- **логов клиентских адресов.** Сервер их не пишет вовсе: при разборе инцидента
-  смотрите access-лог Caddy по времени событий из лога сервера.
+- **an absolute session lifetime.** `/auth/refresh` extends a token using a live
+  token, so a stolen token can be extended indefinitely until the password is
+  changed or the account is disabled. Changing the password
+  (`justcallctl user passwd`) and `user disable` cut every session immediately —
+  that is the revocation mechanism;
+- **a limit on TCP connections.** The server limits the request time, the body
+  size and the number of concurrent argon2 hashes, but connections are counted
+  by the proxy;
+- **logs of client addresses.** The server does not write them at all: when
+  investigating an incident, look at Caddy's access log by the timestamps of the
+  events in the server log.

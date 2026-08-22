@@ -5,7 +5,7 @@ use crate::store::{Credentials, Role};
 
 const PASSWORD: &str = "correct horse battery";
 
-/// Хранилище с alice (обычный) и root (админ).
+/// A store holding alice (regular) and root (admin).
 fn store() -> Arc<Store> {
     let store = Store::in_memory().unwrap();
     store.add(uid("alice"), PASSWORD, Role::User).unwrap();
@@ -17,7 +17,7 @@ fn uid(s: &str) -> UserId {
     UserId::new(s).unwrap()
 }
 
-/// Учётные данные только что заведённого пользователя.
+/// The credentials of a freshly created user.
 fn fresh(role: Role) -> Credentials {
     Credentials {
         role,
@@ -71,8 +71,8 @@ fn token_signed_with_another_secret_is_rejected() {
 #[test]
 fn expired_token_is_reported_separately() {
     let cfg = Config::for_tests();
-    // Библиотека даёт минуту допуска на расхождение часов, поэтому «истёк»
-    // должно быть заведомо больше.
+    // The library allows a minute of clock skew, so "expired" has to be
+    // comfortably further back than that.
     let now = now_unix();
     let claims = Claims {
         sub: "alice".into(),
@@ -95,7 +95,7 @@ fn expired_token_is_reported_separately() {
 fn garbage_is_not_a_token() {
     let cfg = Config::for_tests();
     for junk in ["", "abc", "a.b.c", "Bearer x"] {
-        assert!(verify(&cfg, junk).is_err(), "{junk:?} прошло проверку");
+        assert!(verify(&cfg, junk).is_err(), "{junk:?} passed verification");
     }
 }
 
@@ -106,7 +106,7 @@ fn identity_comes_from_the_store_not_from_the_token() {
     let cfg = Config::for_tests();
     let shared = store();
 
-    // Токен утверждает, что alice — админ. Хранилище говорит иначе.
+    // The token claims alice is an admin. The store says otherwise.
     let (token, _) = issue(&cfg, &uid("alice"), fresh(Role::Admin)).unwrap();
     let identity = identify(&cfg, &shared, &token).unwrap();
     assert_eq!(identity.credentials.role, Role::User);
@@ -133,7 +133,7 @@ fn deleted_user_loses_access_immediately() {
     assert_eq!(
         identify(&cfg, &shared, &token),
         Err(AuthError::InvalidToken),
-        "выданный токен не должен переживать удаление пользователя"
+        "an issued token must not outlive the user it was issued to"
     );
 }
 
@@ -148,7 +148,7 @@ fn disabled_user_loses_access_immediately() {
     assert_eq!(identify(&cfg, &shared, &token), Err(AuthError::Disabled));
 }
 
-// ------------------------------------------------------------- извлечение токена
+// ------------------------------------------------------------ token extraction
 
 #[tokio::test]
 async fn header_token_wins_and_query_works() {
@@ -164,8 +164,8 @@ async fn header_token_wins_and_query_works() {
             .as_str(),
         "alice"
     );
-    // Браузер не умеет ставить заголовки на WebSocket. Токен из query здесь
-    // принимается всегда: пускать ли его вообще, решает `ws.rs` по `DEBUG_UI`.
+    // A browser cannot set headers on a WebSocket. A token from the query is
+    // always accepted here: whether to allow it at all is up to `ws.rs`, by `DEBUG_UI`.
     assert_eq!(
         authenticate(&cfg, &shared, &HeaderMap::new(), Some(&token))
             .await
@@ -177,7 +177,7 @@ async fn header_token_wins_and_query_works() {
     assert_eq!(
         bearer(&header("a"), Some("b")),
         Some("a"),
-        "заголовок приоритетнее query"
+        "the header wins over the query"
     );
 }
 
@@ -197,5 +197,5 @@ async fn missing_and_malformed_credentials() {
 
     let mut basic = HeaderMap::new();
     basic.insert(AUTHORIZATION, "Basic alice:secret".parse().unwrap());
-    assert_eq!(bearer(&basic, None), None, "Basic — не Bearer");
+    assert_eq!(bearer(&basic, None), None, "Basic is not Bearer");
 }

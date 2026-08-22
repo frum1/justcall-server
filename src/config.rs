@@ -1,14 +1,17 @@
-//! Чтение и валидация конфигурации (§3).
+//! Reading and validating the configuration (§3).
 //!
-//! Все таймауты живут здесь и только здесь — их придётся крутить при отладке
-//! на мобильных сетях.
+//! Every timeout lives here and only here — they have to be tuned when
+//! debugging on mobile networks.
 
 use std::env;
 use std::fmt;
+use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
+
+use serde::Deserialize;
 
 use crate::errors::ConfigError;
 use crate::secrets;
@@ -26,94 +29,90 @@ pub struct Config {
     pub ws_pong_timeout: Duration,
     pub max_msg_bytes: usize,
     pub users_db: String,
-    /// Ключ подписи JWT. Наружу не отдаётся и в логи не пишется.
+    /// The JWT signing key. Never handed out, never written to the logs.
     pub jwt_secret: String,
     pub jwt_ttl_secs: u64,
-    /// Файл для `/.well-known/assetlinks.json` (Android App Links). Пока
-    /// приложения нет — `None`, и ручка отвечает 404.
+    /// The file for `/.well-known/assetlinks.json` (Android App Links). While
+    /// there is no app it is `None`, and the endpoint answers 404.
     pub assetlinks_file: Option<String>,
-    /// Отладочная страница на `/` и приём токена в `?token=`.
+    /// The debug page at `/` and accepting the token in `?token=`.
     ///
-    /// По умолчанию **выключено**: и то, и другое нужно только разработчику.
-    /// Страница — полноценная консоль сигналинга, а токен в query оседает
-    /// в access-логах обратного прокси и в истории браузера. Боевой клиент
-    /// ставит `Authorization: Bearer`, и ему всё это не нужно.
+    /// **Off** by default: both are for the developer only. The page is a full
+    /// signalling console, and a token in the query settles in the access logs
+    /// of the reverse proxy and in browser history. A production client sets
+    /// `Authorization: Bearer` and needs none of this.
     ///
-    /// `/i` флаг не трогает: ссылка-приглашение — боевая ручка.
+    /// The flag does not touch `/i`: an invite link is a production endpoint.
     pub debug_ui: bool,
-    /// Внешний адрес сервера: из него строятся ссылки-приглашения — что в
-    /// `justcallctl`, что в `POST /me/invites`.
+    /// The external address of the server: invite links are built from it, both
+    /// in `justcallctl` and in `POST /me/invites`. Assembled from `DOMAIN`
+    /// (see [`public_url_from`]); it has no variable of its own.
     pub public_url: String,
-    /// Доменное имя сервера, как его показывает `GET /server-info`.
-    /// По умолчанию выводится из `PUBLIC_URL`.
+    /// The domain name of the server as `GET /server-info` shows it.
+    /// Derived from `DOMAIN` by default.
     pub server_name: String,
-    /// Человекочитаемое имя сервера — то, что клиент показывает пользователю.
+    /// The human-readable server name — what the client shows to the user.
     pub display_name: String,
-    /// Как клиент подпишет администратора сервера.
+    /// How the client labels the server administrator.
     pub admin_display_name: String,
-    /// Куда написать администратору (телеграм, почта…). `None`, если не задано.
+    /// Where to write to the admin (telegram, email…). `None` when unset.
     pub admin_contact: Option<String>,
-    /// Минимальная версия клиента, которую сервер ещё обслуживает: по ней
-    /// приложение решает, не пора ли предложить обновление.
+    /// The lowest client version the server still serves: the app uses it to
+    /// decide whether it is time to offer an update.
     pub min_client_version: u32,
-    /// Доступ к FCM (§14). `None` — пуши выключены, и сервер работает как
-    /// раньше: до офлайн-абонента дозвониться нельзя. Клиент узнаёт об этом
-    /// из `fcm_supported` в `GET /server-info`.
+    /// Access to FCM (§14), read from the service account file (see
+    /// [`fcm_from_file`]). `None` means there is no file, push is off and the
+    /// server behaves as before: an offline subscriber cannot be reached. The
+    /// client learns about it from `fcm_supported` in `GET /server-info`.
     pub fcm: Option<FcmConfig>,
-    /// Сколько ждать, пока разбуженный пушем клиент поднимет соединение.
-    /// Всё это время звонящий слышит гудки, поэтому счёт на десятки секунд:
-    /// холодный старт приложения по data-сообщению — это единицы секунд.
+    /// How long to wait for a push-woken client to bring a connection up.
+    /// The caller hears ringing all that time, hence tens of seconds: a cold
+    /// app start from a data message takes single-digit seconds.
     ///
-    /// С `ring_timeout` не связан: как только приглашение доставлено, бюджет
-    /// дозвона начинает отсчитываться заново — гудки для вызываемого только
-    /// тогда и начинаются.
+    /// Unrelated to `ring_timeout`: as soon as the invitation is delivered the
+    /// ringing budget starts over — that is when the callee's phone starts
+    /// ringing in the first place.
     pub wake_timeout: Duration,
 }
 
-/// Сервисный аккаунт Firebase: по нему сервер сам выписывает себе OAuth-токен
-/// для FCM HTTP v1 (§14).
+/// A Firebase service account: with it the server issues itself an OAuth token
+/// for FCM HTTP v1 (§14). The parsed subset of the fields of `firebase.json` —
+/// the file the Firebase Console hands out, ready to use, under "Generate new
+/// private key" (see [`fcm_from_file`]).
 #[derive(Clone)]
 pub struct FcmConfig {
     pub project_id: String,
     pub client_email: String,
-    /// PEM закрытого ключа сервисного аккаунта. Наружу не отдаётся и в логи
-    /// не пишется — отсюда и ручной `Debug` ниже.
+    /// The service account private key in PEM. Never handed out, never written
+    /// to the logs — hence the hand-written `Debug` below.
     pub private_key: String,
+    /// The path the file was read from — not a secret, needed only so that
+    /// `main` can check its permissions (the same as for `.env`).
+    pub source_path: String,
 }
 
 impl fmt::Debug for FcmConfig {
-    /// Конфигурация целиком попадает в лог при отладке; закрытый ключ в нём
-    /// оказаться не должен ни при каких обстоятельствах.
+    /// The whole config lands in the log when debugging; the private key must
+    /// never end up there under any circumstances.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FcmConfig")
             .field("project_id", &self.project_id)
             .field("client_email", &self.client_email)
             .field("private_key", &"<redacted>")
+            .field("source_path", &self.source_path)
             .finish()
     }
 }
 
 impl Config {
-    /// `env_file` — путь, откуда dotenvy взял переменные: туда же дописываются
-    /// секреты, если их не задали (см. [`crate::secrets`]).
+    /// `env_file` is where dotenvy took the variables from: that is also where
+    /// missing secrets are appended (see [`crate::secrets`]).
     pub fn from_env(env_file: Option<&Path>) -> Result<Self, ConfigError> {
         let bind_addr: SocketAddr = parse_or("BIND_ADDR", "0.0.0.0:8080")?;
 
-        let turn_urls: Vec<String> = required("TURN_URLS")?
-            .split(',')
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if turn_urls.is_empty() {
-            return Err(ConfigError::Invalid {
-                key: "TURN_URLS",
-                msg: "no urls after parsing".into(),
-            });
-        }
-
-        // Секреты, которых нет, генерируются и сохраняются — иначе первый
-        // запуск требует придумать два ключа, а самый частый исход этого
-        // требования — копипаста из примера.
+        // Missing secrets are generated and saved — otherwise the first start
+        // demands two made-up keys, and the most common outcome of that demand
+        // is a copy-paste from the example.
         let mut generated: Vec<(&'static str, String)> = Vec::new();
         let turn_secret = optional("TURN_SECRET").unwrap_or_else(|| {
             let value = secrets::generate();
@@ -123,7 +122,7 @@ impl Config {
 
         let turn_ttl_secs: u64 = parse_or("TURN_TTL_SECS", "21600")?;
         if turn_ttl_secs < 3600 {
-            // §8: TTL обязан заведомо перекрывать максимальную длительность звонка.
+            // §8: the TTL has to comfortably outlast the longest possible call.
             tracing::warn!(
                 turn_ttl_secs,
                 "TURN_TTL_SECS below 1h is risky: coturn allocation refresh may fail mid-call"
@@ -133,8 +132,8 @@ impl Config {
         let jwt_secret = match optional("JWT_SECRET") {
             Some(value) => {
                 if value.len() < MIN_JWT_SECRET_LEN {
-                    // HS256 с коротким ключом подбирается офлайн по одному
-                    // перехваченному токену: это ошибка запуска, а не warn.
+                    // HS256 with a short key is brute-forced offline from a single
+                    // intercepted token: that is a start-up error, not a warning.
                     return Err(ConfigError::Invalid {
                         key: "JWT_SECRET",
                         msg: format!("must be at least {MIN_JWT_SECRET_LEN} characters"),
@@ -153,11 +152,32 @@ impl Config {
             secrets::announce_and_persist(env_file, &generated);
         }
 
-        let public_url = optional("PUBLIC_URL")
-            .map(|v| v.trim_end_matches('/').to_owned())
-            .unwrap_or_else(|| "http://127.0.0.1:8080".into());
-        let server_name =
-            optional("SERVER_NAME").unwrap_or_else(|| derive_server_name(&public_url));
+        // One domain for everything: invite links, the server name, the relay
+        // addresses. Nothing left to drift apart.
+        let domain = optional("DOMAIN").unwrap_or_else(|| DEFAULT_DOMAIN.into());
+        let public_url = public_url_from(&domain);
+        let host = derive_server_name(&public_url);
+        let server_name = optional("SERVER_NAME").unwrap_or_else(|| host.clone());
+
+        // The default relay is the same host: the coturn from docker-compose sits
+        // right next to it. A standalone TURN server is set explicitly.
+        let turn_urls: Vec<String> = match optional("TURN_URLS") {
+            Some(raw) => {
+                let urls: Vec<String> = raw
+                    .split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if urls.is_empty() {
+                    return Err(ConfigError::Invalid {
+                        key: "TURN_URLS",
+                        msg: "no urls after parsing".into(),
+                    });
+                }
+                urls
+            }
+            None => default_turn_urls(&host),
+        };
 
         let cfg = Config {
             bind_addr,
@@ -181,7 +201,7 @@ impl Config {
             admin_display_name: optional("ADMIN_DISPLAY_NAME").unwrap_or_else(|| "admin".into()),
             admin_contact: optional("ADMIN_CONTACT"),
             min_client_version: parse_or("MIN_CLIENT_VERSION", "1")?,
-            fcm: fcm_from_env()?,
+            fcm: fcm_from_file()?,
             wake_timeout: secs(parse_or("WAKE_TIMEOUT_SECS", "20")?),
         };
 
@@ -203,7 +223,7 @@ impl Config {
 
 #[cfg(test)]
 impl Config {
-    /// Значения по умолчанию для юнит-тестов; сеть не поднимается.
+    /// Defaults for the unit tests; no network is brought up.
     pub fn for_tests() -> Config {
         Config {
             bind_addr: "127.0.0.1:0".parse().expect("valid addr"),
@@ -233,133 +253,153 @@ impl Config {
     }
 }
 
-/// Все три переменные или ни одной: наполовину заданный сервисный аккаунт —
-/// это опечатка, и молча выключенные из-за неё пуши потом ищут неделю.
-fn fcm_from_env() -> Result<Option<FcmConfig>, ConfigError> {
-    let project_id = optional("FCM_PROJECT_ID");
-    let client_email = optional("FCM_CLIENT_EMAIL");
-    let private_key = optional("FCM_PRIVATE_KEY");
+/// The service account path when `FCM_SERVICE_ACCOUNT_FILE` is unset: it is
+/// enough to drop the file the Firebase Console gives you under "Generate new
+/// private key" next to the server, without renaming it.
+pub const DEFAULT_FCM_SERVICE_ACCOUNT_FILE: &str = "./firebase.json";
 
-    match (project_id, client_email, private_key) {
-        (None, None, None) => Ok(None),
-        (Some(project_id), Some(client_email), Some(private_key)) => Ok(Some(FcmConfig {
-            project_id,
-            client_email,
-            private_key: unescape_pem(&private_key),
-        })),
-        (project_id, client_email, private_key) => {
-            let missing: Vec<&str> = [
-                ("FCM_PROJECT_ID", project_id.is_none()),
-                ("FCM_CLIENT_EMAIL", client_email.is_none()),
-                ("FCM_PRIVATE_KEY", private_key.is_none()),
-            ]
-            .into_iter()
-            .filter_map(|(key, absent)| absent.then_some(key))
-            .collect();
-            Err(ConfigError::Invalid {
-                key: "FCM_PROJECT_ID",
-                msg: format!("для FCM не хватает переменных: {}", missing.join(", ")),
-            })
+/// The Firebase service account is read whole from the JSON file — the very one
+/// downloaded from Firebase Console → Project settings → Service accounts →
+/// "Generate new private key", with no manual editing at all: no splitting it
+/// into three variables, no escaping the newlines of the key for `.env`.
+///
+/// No path set explicitly and no file in the default place — push is silently
+/// off: `fcm_supported: false`, the server behaves as before. But if
+/// `FCM_SERVICE_ACCOUNT_FILE` is set explicitly and the file is missing or does
+/// not parse, that is a typo, not "push is not wanted" — staying silent here
+/// means a week of hunting for why push is off.
+fn fcm_from_file() -> Result<Option<FcmConfig>, ConfigError> {
+    let explicit = optional("FCM_SERVICE_ACCOUNT_FILE");
+    let path = explicit
+        .clone()
+        .unwrap_or_else(|| DEFAULT_FCM_SERVICE_ACCOUNT_FILE.to_owned());
+
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if explicit.is_none() && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
         }
-    }
+        Err(err) => {
+            return Err(ConfigError::Invalid {
+                key: "FCM_SERVICE_ACCOUNT_FILE",
+                msg: format!("{path}: {err}"),
+            });
+        }
+    };
+
+    let account: ServiceAccountFile =
+        serde_json::from_str(&raw).map_err(|err| ConfigError::Invalid {
+            key: "FCM_SERVICE_ACCOUNT_FILE",
+            msg: format!("{path}: {err}"),
+        })?;
+
+    Ok(Some(FcmConfig {
+        project_id: account.project_id,
+        client_email: account.client_email,
+        private_key: account.private_key,
+        source_path: path,
+    }))
 }
 
-/// Ключ из JSON сервисного аккаунта — многострочный, а в `.env` он живёт одной
-/// строкой с `\n`. Кавычки dotenvy разбирает сам, но переменную можно задать и
-/// мимо файла, поэтому escape-последовательность разворачиваем здесь: в PEM
-/// обратный слэш не встречается, так что спутать не с чем.
-fn unescape_pem(raw: &str) -> String {
-    raw.replace("\\n", "\n")
+/// The subset of `firebase.json` fields the server needs. The rest (`type`,
+/// `private_key_id`, `client_id`, `token_uri`…) are not parsed — `serde` simply
+/// ignores them.
+#[derive(Deserialize)]
+struct ServiceAccountFile {
+    project_id: String,
+    client_email: String,
+    /// In the JSON itself the newlines are already real (`\n` in the source is
+    /// JSON escaping, not two literal characters), so `serde` unfolds the key
+    /// into a valid PEM with no extra processing.
+    private_key: String,
 }
 
-/// Общий для сервера и `justcallctl` путь по умолчанию.
+/// The default path shared by the server and `justcallctl`.
 pub const DEFAULT_USERS_DB: &str = "./users.db";
 
-/// 256 бит энтропии для HS256; в символах — с запасом.
+/// 256 bits of entropy for HS256; in characters, with room to spare.
 pub const MIN_JWT_SECRET_LEN: usize = 32;
 
-/// Попыток входа на один логин за окно. Лимит на логин, а не на IP: за обратным
-/// прокси все адреса одинаковые, а защищать надо именно учётную запись.
+/// Sign-in attempts per login per window. Per login, not per IP: behind a
+/// reverse proxy every address looks the same, and it is the account that has
+/// to be protected.
 pub const LOGIN_RATE_LIMIT: usize = 10;
 pub const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
 
-/// Смен собственного номера на пользователя за окно.
+/// Changes of one's own phone number per user per window.
 ///
-/// Занятый чужой учёткой номер отвечает `phone_taken`, а свободный — успехом:
-/// и то, и другое отвечает на вопрос «есть ли у этого номера учётная запись».
-/// Без лимита любой вошедший перебирает диапазон номеров и получает список
-/// абонентов сервиса — то есть ровно то, что скрывает правило взаимной
-/// видимости. Свой номер меняют раз в жизни, поэтому пять в час не жмут
-/// никому, кроме перебирающего.
+/// A number taken by another account answers `phone_taken`, a free one answers
+/// with success: either way the question "does this number have an account"
+/// gets answered. Without a limit anyone signed in can walk a range of numbers
+/// and obtain the list of subscribers — exactly what the mutual visibility rule
+/// hides. People change their number once in a lifetime, so five an hour pinch
+/// nobody but the one enumerating.
 pub const PHONE_CHANGE_LIMIT: usize = 5;
 pub const PHONE_CHANGE_WINDOW: Duration = Duration::from_secs(3600);
 
-/// Регистраций push-токена на пользователя за окно. Клиент делает это редко —
-/// при входе и когда FCM сам обновит токен, — а вот запись в базу дешёвая
-/// ровно настолько, чтобы ей злоупотребить.
+/// Push token registrations per user per window. A client does this rarely — on
+/// sign-in and when FCM rotates the token — but the database write is cheap
+/// enough to be worth abusing.
 pub const PUSH_TOKEN_LIMIT: usize = 20;
 pub const PUSH_TOKEN_WINDOW: Duration = Duration::from_secs(3600);
 
-/// Потолок времени на один запрос к Google (OAuth и отправка пуша). Без него
-/// зависший ответ держит поток блокирующего пула, а звонок — гудки.
+/// The time ceiling for one request to Google (OAuth and sending a push). Without
+/// it a hung response holds a blocking-pool thread, and a call holds the ringing.
 pub const FCM_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Насколько раньше срока сервер считает OAuth-токен протухшим. Запас нужен
-/// на дорогу до Google и расхождение часов.
+/// How long before the deadline the server treats an OAuth token as stale. The
+/// margin covers the trip to Google and clock skew.
 pub const OAUTH_TOKEN_SLACK: Duration = Duration::from_secs(60);
 
-/// Сколько argon2 считается одновременно. Каждый — десятки миллисекунд и 19 МБ;
-/// без потолка поток входов и регистраций выедает и CPU, и память (блокирующий
-/// пул tokio по умолчанию до 512 потоков).
+/// How many argon2 hashes run at once. Each is tens of milliseconds and 19 MB;
+/// without a ceiling a stream of sign-ins and registrations eats both CPU and
+/// memory (tokio's blocking pool goes up to 512 threads by default).
 pub const PASSWORD_HASH_CONCURRENCY: usize = 8;
 
-/// Сколько запрос готов ждать своей очереди на argon2, прежде чем получить 503.
+/// How long a request waits its turn for argon2 before getting a 503.
 ///
-/// Одного семафора мало: он ограничивает счёт, но не очередь к нему. Лимит
-/// входа привязан к логину и обходится ротацией логинов, так что поток
-/// запросов выстраивает очередь неограниченной длины, и живые пользователи
-/// ждут в ней наравне с перебором. Явный отказ честнее: клиент повторит,
-/// а сервер не копит работу, за которой уже никто не придёт.
+/// A semaphore alone is not enough: it bounds the count, not the queue for it.
+/// The sign-in limit is per login and is worked around by rotating logins, so a
+/// stream of requests builds an unbounded queue and real users wait in it next
+/// to the brute force. An explicit refusal is more honest: the client retries and
+/// the server does not pile up work nobody will come back for.
 pub const HASH_WAIT_MAX: Duration = Duration::from_secs(5);
 
-/// Потолок времени на один HTTP-запрос. WebSocket не в счёт: `/ws` живёт
-/// часами, и таймаут на него не вешается.
+/// The time ceiling for a single HTTP request. WebSockets do not count: `/ws`
+/// lives for hours and gets no timeout.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Потолок тела HTTP-запроса. Здесь ходят только короткие JSON'ы (вход,
-/// регистрация, номер), а SDP летит через WebSocket и меряется отдельно.
-/// Умолчание axum — 2 МБ, и на ручке, за которой стоит argon2, это перебор.
+/// The HTTP request body ceiling. Only short JSON bodies travel here (sign-in,
+/// registration, phone number); SDP goes over the WebSocket and is measured
+/// separately. The axum default is 2 MB, which is too much for an endpoint with
+/// argon2 behind it.
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 
-/// §13: жёсткие лимиты, не выносимые в конфиг.
+/// §13: hard limits, not exposed to the config.
 pub const MAX_SDP_BYTES: usize = 32 * 1024;
 pub const MAX_CANDIDATE_BYTES: usize = 1024;
-/// invite'ов от одного пользователя в минуту.
+/// invites from one user per minute.
 pub const INVITE_RATE_LIMIT: usize = 10;
 pub const INVITE_RATE_WINDOW: Duration = Duration::from_secs(60);
-/// Ссылок-приглашений, которые пользователь выпускает сам (`POST
-/// /me/invites`), за окно. Не путать с [`INVITE_RATE_LIMIT`] — тот про
-/// звонки (`invite` в сигналинге), этот — про регистрацию новых людей.
+/// Invite links a user issues on their own (`POST /me/invites`) per window. Not
+/// to be confused with [`INVITE_RATE_LIMIT`] — that one is about calls (`invite`
+/// in the signalling), this one about registering new people.
 pub const INVITE_CREATE_LIMIT: usize = 100;
 pub const INVITE_CREATE_WINDOW: Duration = Duration::from_secs(3600);
-/// Срок действия приглашения, выпущенного пользователем самостоятельно —
-/// тот же, что у `justcallctl invite create` по умолчанию.
+/// The lifetime of an invite a user issued themselves — the same as the default
+/// of `justcallctl invite create`.
 pub const SELF_INVITE_TTL_SECS: u64 = 48 * 3600;
-/// сообщений от одного соединения за окно.
+/// messages from one connection per window.
 pub const MSG_RATE_LIMIT: usize = 100;
 pub const MSG_RATE_WINDOW: Duration = Duration::from_secs(10);
-/// Сколько раз соединение может превысить лимит сообщений, прежде чем его закроют.
+/// How many times a connection may exceed the message limit before it is closed.
 pub const MSG_RATE_STRIKES: u32 = 3;
 
 fn secs(v: u64) -> Duration {
     Duration::from_secs(v)
 }
 
-fn required(key: &'static str) -> Result<String, ConfigError> {
-    optional(key).ok_or(ConfigError::Missing { key })
-}
-
-/// Пустая строка равнозначна отсутствию: `KEY=` в .env — это «не задано».
+/// An empty string is the same as absence: `KEY=` in .env means "not set".
 fn optional(key: &'static str) -> Option<String> {
     match env::var(key) {
         Ok(v) if !v.trim().is_empty() => Some(v.trim().to_owned()),
@@ -367,9 +407,9 @@ fn optional(key: &'static str) -> Option<String> {
     }
 }
 
-/// Булев флаг: `1`, `true`, `yes`, `on` — включено, всё остальное отвергается.
-/// Молча считать опечатку выключенным флагом можно, но включённым — нельзя,
-/// а угадывать, что имелось в виду, — тем более.
+/// A boolean flag: `1`, `true`, `yes`, `on` mean on, everything else is rejected.
+/// Silently reading a typo as off would be tolerable, as on would not, and
+/// guessing what was meant is worse still.
 fn flag(key: &'static str) -> Result<bool, ConfigError> {
     match optional(key) {
         None => Ok(false),
@@ -378,14 +418,42 @@ fn flag(key: &'static str) -> Result<bool, ConfigError> {
             "0" | "false" | "no" | "off" => Ok(false),
             other => Err(ConfigError::Invalid {
                 key,
-                msg: format!("ожидается true или false, получено {other:?}"),
+                msg: format!("expected true or false, got {other:?}"),
             }),
         },
     }
 }
 
-/// Хост из `PUBLIC_URL` без схемы, порта и пути — запасное имя сервера,
-/// когда `SERVER_NAME` не задан явно.
+/// `DOMAIN` when nobody set it: the server comes up locally and the links point
+/// where the developer's client is looking.
+pub const DEFAULT_DOMAIN: &str = "http://127.0.0.1:8080";
+
+/// The external address of the server from `DOMAIN`. A bare name is a domain
+/// behind TLS (`call.example.com` → `https://call.example.com`); a scheme is
+/// spelled out only where there is no TLS, i.e. during development
+/// (`DOMAIN=http://127.0.0.1:8080`).
+pub fn public_url_from(domain: &str) -> String {
+    let domain = domain.trim().trim_end_matches('/');
+    if domain.contains("://") {
+        domain.to_owned()
+    } else {
+        format!("https://{domain}")
+    }
+}
+
+/// The relay addresses when `TURN_URLS` is unset: the coturn from
+/// `docker-compose.yml` listens on 3478 on the same host. The TCP variant is for
+/// networks that block UDP; the relay has no TLS and needs none: DTLS-SRTP
+/// encrypts the media itself.
+fn default_turn_urls(host: &str) -> Vec<String> {
+    vec![
+        format!("turn:{host}:3478"),
+        format!("turn:{host}:3478?transport=tcp"),
+    ]
+}
+
+/// The host of the external address without scheme, port or path — the fallback
+/// server name when `SERVER_NAME` is not set explicitly.
 fn derive_server_name(public_url: &str) -> String {
     let without_scheme = public_url
         .split_once("://")

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn matches_openssl() {
-    // Векторы сверены с эталоном, которым проверяют и сам coturn:
+    // The vectors are checked against the reference coturn itself is tested with:
     //   printf '%s' "<username>" | openssl dgst -sha1 -hmac "<secret>" -binary | base64
     assert_eq!(
         sign("north", "12334939:mbzrxpgjys"),

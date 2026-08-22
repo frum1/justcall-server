@@ -1,8 +1,15 @@
 /target
 /.env
+/firebase.json
 /users.db
 /users.db-wal
 /users.db-shm
 /users.json
 /users.json.imported
 /.claude
+firebase.json
+
+# manual install: the config of your own coturn (docker has none — coturn is
+# configured right in docker-compose.yml)
+/turnserver.conf
+/assetlinks.json

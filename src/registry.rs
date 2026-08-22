@@ -1,12 +1,12 @@
-//! Реестр пользователей и звонков — вся машина состояний (§7).
+//! The registry of users and calls — the whole state machine (§7).
 //!
-//! Правило из §12.1: логика переходов живёт только здесь. `ws.rs` парсит,
-//! вызывает метод реестра и отправляет результат.
+//! The rule from §12.1: transition logic lives only here. `ws.rs` parses, calls
+//! a registry method and sends the result.
 //!
-//! Внутри [`Inner`] всё синхронно: `UnboundedSender::send` не блокирует,
-//! поэтому мьютекс никогда не удерживается через `.await` (§12.2). Побочные
-//! эффекты, которым нужен `.await` (таймеры, пуши), возвращаются наружу
-//! как [`Effects`] и запускаются уже без блокировки.
+//! Everything inside [`Inner`] is synchronous: `UnboundedSender::send` does not
+//! block, so the mutex is never held across an `.await` (§12.2). Side effects
+//! that do need `.await` (timers, pushes) are returned to the caller as
+//! [`Effects`] and run once the lock is released.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -28,23 +28,23 @@ use crate::push::PushSender;
 use crate::store::Store;
 use crate::turn;
 
-// ------------------------------------------------------------------ справочник
+// ------------------------------------------------------------------- directory
 
-/// Кто кому виден. Правило живёт в хранилище (взаимные контакты по номерам),
-/// а машина состояний спрашивает его через трейт: иначе половина реестра
-/// зависела бы от SQLite, а тесты §7.4 — от базы на диске.
+/// Who sees whom. The rule lives in the store (mutual contacts by number) and
+/// the state machine asks through a trait: otherwise half the registry would
+/// depend on SQLite, and the §7.4 tests on a database on disk.
 pub trait Directory: Send + Sync {
     fn sees(&self, from: &UserId, to: &UserId) -> bool;
 
-    /// §14: есть ли у абонента зарегистрированные push-токены, то есть можно
-    /// ли его будить. Спрашивается на `invite` офлайн-абоненту — это и есть
-    /// развилка между пушем и прежним `user_offline`.
+    /// §14: does the subscriber have registered push tokens, i.e. can they be
+    /// woken. Asked on an `invite` to an offline subscriber — this is the fork
+    /// between a push and the old `user_offline`.
     fn wakeable(&self, user: &UserId) -> bool;
 }
 
 impl Directory for Store {
-    /// Сбой базы трактуется как «не видит»: пустить звонок мимо правила
-    /// видимости хуже, чем не соединить.
+    /// A database failure is read as "does not see": letting a call past the
+    /// visibility rule is worse than not connecting it.
     fn sees(&self, from: &UserId, to: &UserId) -> bool {
         match Store::sees(self, from, to) {
             Ok(visible) => visible,
@@ -55,8 +55,8 @@ impl Directory for Store {
         }
     }
 
-    /// Сбой базы — «будить нечем»: звонящий получит привычное `user_offline`
-    /// вместо гудков в пустоту.
+    /// A database failure means "nothing to wake with": the caller gets the
+    /// familiar `user_offline` instead of ringing into the void.
     fn wakeable(&self, user: &UserId) -> bool {
         match Store::has_push_tokens(self, user) {
             Ok(any) => any,
@@ -68,44 +68,44 @@ impl Directory for Store {
     }
 }
 
-/// Что справочник рассказал про `invite` до захвата мьютекса.
+/// What the directory said about an `invite` before the mutex was taken.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Lookup {
-    /// Виден ли вызываемый звонящему (взаимные контакты).
+    /// Whether the callee is visible to the caller (mutual contacts).
     pub sees: bool,
-    /// Можно ли разбудить вызываемого пушем, если он офлайн.
+    /// Whether the callee can be woken by push when offline.
     pub wakeable: bool,
 }
 
-// ------------------------------------------------------------------ состояние
+// ----------------------------------------------------------------------- state
 
 /// §7.1
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UserState {
     Idle,
-    /// Участвует в звонке в любом статусе.
+    /// Taking part in a call, in any status.
     Busy(CallId),
 }
 
-/// §7.2. Отдельного состояния `Ended` нет — звонок удаляется из реестра.
+/// §7.2. There is no separate `Ended` state — the call is removed from the registry.
 #[derive(Debug)]
 struct Call {
     id: CallId,
     caller: UserId,
     callee: UserId,
     status: CallStatus,
-    /// Инкрементируется при КАЖДОЙ смене статуса; см. §11.
+    /// Incremented on EVERY status change; see §11.
     generation: u64,
     created_at: Instant,
-    /// §14: предложение звонящего, придержанное на время `Waking`. У обычного
-    /// звонка SDP уходит вызываемому сразу и здесь не задерживается.
+    /// §14: the caller's offer, held for the duration of `Waking`. In an ordinary
+    /// call the SDP goes to the callee at once and never lingers here.
     offer: Option<String>,
-    /// Начало отсчёта бюджета дозвона (§11). Обычно совпадает с `created_at`,
-    /// но у разбуженного пушем абонента отсчёт начинается заново — с момента,
-    /// когда он наконец увидел входящий, а не когда его начали будить.
+    /// The start of the ringing budget (§11). Usually the same as `created_at`,
+    /// but for a push-woken subscriber it starts over — from the moment they
+    /// finally saw the incoming call, not from when the waking began.
     ring_from: Instant,
-    /// Момент перехода в `Active`. Отличает «сколько идёт разговор» от
-    /// «сколько прошло с начала дозвона» — нужно только админскому API.
+    /// The moment of the transition to `Active`. Tells "how long the conversation
+    /// has run" from "how long since ringing started" — needed by the admin API only.
     answered_at: Option<Instant>,
 }
 
@@ -134,19 +134,19 @@ impl Call {
 struct Conn {
     id: ConnId,
     tx: UnboundedSender<ServerMsg>,
-    /// Скользящее окно для лимита «сообщений от одного соединения» (§13).
+    /// The sliding window for the "messages from one connection" limit (§13).
     msgs: VecDeque<Instant>,
     strikes: u32,
 }
 
 struct UserEntry {
-    /// `None` — пользователь офлайн. Запись остаётся, пока он в звонке (§10).
+    /// `None` means the user is offline. The record stays while they are in a call (§10).
     conn: Option<Conn>,
     state: UserState,
-    /// Растёт при каждом connect/disconnect; отменяет устаревшие grace-таймеры.
+    /// Grows on every connect/disconnect; invalidates stale grace timers.
     offline_gen: u64,
-    /// Скользящее окно для лимита invite'ов (§13). Живёт на пользователе,
-    /// а не на соединении, чтобы переподключение не сбрасывало счётчик.
+    /// The sliding window for the invite limit (§13). It lives on the user, not
+    /// on the connection, so that reconnecting does not reset the counter.
     invites: VecDeque<Instant>,
 }
 
@@ -161,10 +161,10 @@ impl UserEntry {
     }
 }
 
-// ------------------------------------------------------------------- эффекты
+// --------------------------------------------------------------------- effects
 
-/// Отложенная задача (§11). Отмены нет: таймер, чей `generation` устарел,
-/// молча умирает при срабатывании.
+/// A deferred task (§11). There is no cancellation: a timer whose `generation`
+/// is stale dies quietly when it fires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Timer {
     Call {
@@ -198,23 +198,23 @@ pub struct Stats {
     pub calls: usize,
 }
 
-/// Живой звонок глазами администратора (`GET /admin/calls`).
+/// A live call as the administrator sees it (`GET /admin/calls`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallSnapshot {
     pub call_id: CallId,
     pub caller: UserId,
     pub callee: UserId,
     pub status: CallStatus,
-    /// С момента `invite`.
+    /// Since `invite`.
     pub age: Duration,
-    /// С момента перехода в `Active`; `None` — разговор ещё не начался.
+    /// Since the transition to `Active`; `None` if the conversation has not started.
     pub talk: Option<Duration>,
     pub caller_online: bool,
     pub callee_online: bool,
 }
 
-/// Подключённый пользователь (`GET /admin/users`). Офлайн-пользователей реестр
-/// не хранит — их добирают из хранилища.
+/// A connected user (`GET /admin/users`). The registry does not keep offline
+/// users — those are fetched from the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserSnapshot {
     pub user_id: UserId,
@@ -246,7 +246,7 @@ impl Inner {
         }
     }
 
-    /// Живые звонки, свежие сверху.
+    /// Live calls, the freshest on top.
     fn calls_snapshot(&self) -> Vec<CallSnapshot> {
         let online = |user: &UserId| {
             self.users
@@ -288,17 +288,17 @@ impl Inner {
         users
     }
 
-    // --- отправка
+    // --- sending
 
     fn send(&self, user: &UserId, msg: ServerMsg) {
         let Some(entry) = self.users.get(user) else {
             return;
         };
         let Some(conn) = entry.conn.as_ref() else {
-            return; // офлайн: сообщение теряется, это нормально (§10)
+            return; // offline: the message is lost, and that is fine (§10)
         };
         if conn.tx.send(msg).is_err() {
-            // Приёмник исчез — соединение уже умирает, disconnect придёт следом.
+            // The receiver is gone — the connection is dying, disconnect follows.
             tracing::debug!(%user, "send failed: receiver dropped");
         }
     }
@@ -307,9 +307,9 @@ impl Inner {
         self.send(user, ServerMsg::error(call_id, code, msg));
     }
 
-    // --- жизненный цикл соединения
+    // --- connection life cycle
 
-    /// §5.3: новое соединение вытесняет старое. Активный звонок не рвётся.
+    /// §5.3: a new connection displaces the old one. An active call is not torn down.
     pub fn connect(
         &mut self,
         user: &UserId,
@@ -322,15 +322,15 @@ impl Inner {
             .or_insert_with(UserEntry::new);
 
         if let Some(old) = entry.conn.take() {
-            // Сообщение уйдёт, после чего write-задача увидит закрытый канал
-            // и закроет сокет.
+            // The message goes out, then the write task sees a closed channel
+            // and closes the socket.
             let _ = old.tx.send(ServerMsg::Closed {
                 reason: ClosedReason::Replaced,
             });
             tracing::info!(%user, old_conn = %old.id, new_conn = %conn_id, "connection replaced");
         }
 
-        // Снимает grace-таймер, если пользователь возвращался из офлайна (§10).
+        // Clears the grace timer if the user was coming back from offline (§10).
         entry.offline_gen += 1;
         entry.conn = Some(Conn {
             id: conn_id,
@@ -343,9 +343,9 @@ impl Inner {
         match state {
             UserState::Idle => None,
             UserState::Busy(call_id) => match self.calls.get(&call_id) {
-                // Разбуженного пушем ждёт не «восстановление контекста», а
-                // обычный входящий: его отдаёт `deliver_waking` сразу после
-                // `ready`, и дублировать тот же звонок в `activeCall` незачем.
+                // A push-woken user is not awaiting "context restoration" but an
+                // ordinary incoming call: `deliver_waking` hands it over right
+                // after `ready`, and duplicating it in `activeCall` is pointless.
                 Some(call)
                     if call.status == CallStatus::Waking
                         && call.role_of(user) == Some(Role::Callee) =>
@@ -359,7 +359,7 @@ impl Inner {
                     role: call.role_of(user)?,
                 }),
                 None => {
-                    // Звонка уже нет — рассинхрон, чиним состояние.
+                    // The call is gone — a desync, we repair the state.
                     tracing::warn!(%user, %call_id, "user was busy with a missing call");
                     self.users.get_mut(user)?.state = UserState::Idle;
                     None
@@ -368,19 +368,19 @@ impl Inner {
         }
     }
 
-    /// §14: отдать придержанное приглашение абоненту, которого разбудил пуш.
+    /// §14: hand the held invitation to a subscriber the push has woken.
     ///
-    /// Отдельным шагом после [`Inner::connect`], а не внутри него: `ready`
-    /// обязано быть первым сообщением после апгрейда (§6.2), а оно уходит
-    /// напрямую в канал соединения, минуя реестр.
+    /// A separate step after [`Inner::connect`] rather than inside it: `ready`
+    /// has to be the first message after the upgrade (§6.2), and it goes straight
+    /// into the connection channel, bypassing the registry.
     pub fn deliver_waking(&mut self, user: &UserId) -> Effects {
         let mut fx = Effects::default();
 
         let Some(UserState::Busy(call_id)) = self.users.get(user).map(|e| e.state) else {
             return fx;
         };
-        // Звонок мог не дожить до подключения: пока телефон просыпался,
-        // истёк wake-таймер или звонящий передумал.
+        // The call may not have survived until the connection: while the phone
+        // woke up, the wake timer expired or the caller changed their mind.
         let Some(call) = self.calls.get_mut(&call_id) else {
             return fx;
         };
@@ -390,14 +390,14 @@ impl Inner {
 
         let caller = call.caller.clone();
         let Some(sdp) = call.offer.take() else {
-            // Такого не бывает: `Waking` заводится только вместе с offer.
+            // This does not happen: `Waking` is only ever created with an offer.
             tracing::error!(%call_id, "a waking call without an offer");
             self.end_call(call_id, Reason::ServerError);
             return fx;
         };
 
-        // Бюджет дозвона отсчитывается заново: гудки для вызываемого только
-        // сейчас и начинаются.
+        // The ringing budget starts over: the callee's phone starts ringing only
+        // now.
         call.ring_from = Instant::now();
         let generation = self.advance(call_id, CallStatus::Inviting);
         tracing::info!(%call_id, callee = %user, "the woken callee is connected, delivering the invite");
@@ -418,14 +418,14 @@ impl Inner {
         fx
     }
 
-    /// §10: пользователь помечается офлайн, но из звонка не удаляется.
+    /// §10: the user is marked offline but is not removed from the call.
     pub fn disconnect(&mut self, user: &UserId, conn_id: ConnId) -> Effects {
         let mut fx = Effects::default();
 
         let Some(entry) = self.users.get_mut(user) else {
             return fx;
         };
-        // Закрытие уже вытесненного соединения ничего не значит.
+        // Closing an already displaced connection means nothing.
         if entry.conn.as_ref().map(|c| c.id) != Some(conn_id) {
             return fx;
         }
@@ -451,7 +451,7 @@ impl Inner {
         fx
     }
 
-    /// Закрыть соединение по инициативе сервера (§13).
+    /// Close a connection on the server's initiative (§13).
     fn force_disconnect(
         &mut self,
         user: &UserId,
@@ -463,11 +463,11 @@ impl Inner {
         self.disconnect(user, conn_id)
     }
 
-    // --- диспетчер
+    // --- dispatcher
 
-    /// `lookup` — ответ справочника для `invite`; для остальных сообщений он
-    /// не значит ничего. Спрашивает справочник [`Registry::handle`] — до
-    /// захвата мьютекса, потому что за ответом стоит запрос в SQLite.
+    /// `lookup` is the directory's answer for `invite`; for other messages it
+    /// means nothing. [`Registry::handle`] is what asks the directory — before
+    /// taking the mutex, because a SQLite query stands behind the answer.
     pub fn handle(
         &mut self,
         user: &UserId,
@@ -475,7 +475,7 @@ impl Inner {
         msg: ClientMsg,
         lookup: Lookup,
     ) -> Effects {
-        // Сообщения из вытесненного соединения игнорируются целиком.
+        // Messages from a displaced connection are ignored entirely.
         let current = self
             .users
             .get(user)
@@ -513,7 +513,7 @@ impl Inner {
         }
     }
 
-    // --- переходы (§7.3, §7.4)
+    // --- transitions (§7.3, §7.4)
 
     fn invite(
         &mut self,
@@ -567,9 +567,9 @@ impl Inner {
             return fx;
         }
 
-        // Проверка справочника — до всего, что может выдать существование
-        // абонента: невидимый неотличим от несуществующего, и ни `busy`,
-        // ни пуш-будильник до него не доходят.
+        // The directory check comes before anything that could betray the
+        // subscriber's existence: an invisible one is indistinguishable from a
+        // non-existent one, and neither `busy` nor a push wake-up reaches them.
         if !lookup.sees {
             tracing::debug!(%from, %to, "invite to someone outside the directory");
             self.error(
@@ -581,14 +581,14 @@ impl Inner {
             return fx;
         }
 
-        // §9.2 + §14: вызываемый офлайн. Разбудить его пушем можно, только
-        // если он сам этого захотел — то есть зарегистрировал push-токен.
-        // Иначе всё как раньше: `user_offline` сразу, без придержанного
-        // звонка. Это и есть фоллбэк для клиента на постоянном соединении.
+        // §9.2 + §14: the callee is offline. Waking them by push is allowed only
+        // if they asked for it themselves, i.e. registered a push token.
+        // Otherwise everything is as before: `user_offline` at once, with no held
+        // call. That is the fallback for a client on a permanent connection.
         let callee = self.users.get(&to);
         if callee.is_none_or(|e| e.conn.is_none()) {
-            // Занятый абонент, ушедший в офлайн посреди разговора, до сих пор
-            // числится в звонке: будить его вторым — только сбивать первый.
+            // A busy subscriber who went offline mid-conversation is still listed
+            // in the call: waking them for a second one only disrupts the first.
             let busy = matches!(callee.map(|e| e.state), Some(UserState::Busy(_)));
             if busy || !lookup.wakeable {
                 self.error(
@@ -607,8 +607,8 @@ impl Inner {
                 call_id,
                 from: from.clone(),
             });
-            // Звонящему в этот момент не уходит ничего: для него всё выглядит
-            // как обычный дозвон, просто первые секунды подольше.
+            // Nothing goes to the caller at this point: to them it looks like an
+            // ordinary ring, just with a longer first few seconds.
             fx.timers.push(Timer::Call {
                 call_id,
                 generation: 0,
@@ -616,7 +616,7 @@ impl Inner {
             });
             return fx;
         }
-        // §9.3 / §9.4: занят — первый invite выиграл, второй получает busy.
+        // §9.3 / §9.4: busy — the first invite won, the second one gets busy.
         if matches!(callee.map(|e| e.state), Some(UserState::Busy(_))) {
             self.error(
                 from,
@@ -646,10 +646,10 @@ impl Inner {
         fx
     }
 
-    /// Заводит звонок и занимает обе стороны.
+    /// Creates the call and makes both sides busy.
     ///
-    /// `offer` придерживает SDP до подключения вызываемого и заполняется
-    /// только для `Waking` (§14).
+    /// `offer` holds the SDP until the callee connects and is filled in only for
+    /// `Waking` (§14).
     fn open_call(
         &mut self,
         call_id: CallId,
@@ -673,9 +673,9 @@ impl Inner {
                 answered_at: None,
             },
         );
-        // Записи вызываемого может не быть вовсе: офлайн-пользователей реестр
-        // не держит. Без неё `set_state` промолчал бы, и абонент, которого
-        // сейчас будят, считался бы свободным для второго звонящего.
+        // The callee may have no record at all: the registry does not keep offline
+        // users. Without it `set_state` would stay silent, and a subscriber being
+        // woken right now would look free to a second caller.
         self.users
             .entry(callee.clone())
             .or_insert_with(UserEntry::new);
@@ -711,7 +711,7 @@ impl Inner {
         let generation = self.advance(call_id, CallStatus::Ringing);
         self.send(&caller, ServerMsg::Ringing { call_id });
 
-        // §11: общий бюджет RING_TIMEOUT_SECS отсчитывается от создания звонка.
+        // §11: the overall RING_TIMEOUT_SECS budget counts from the call's creation.
         fx.timers.push(Timer::Call {
             call_id,
             generation,
@@ -784,7 +784,7 @@ impl Inner {
             return fx;
         }
 
-        // Клиент может уточнить причину, но только в пределах словаря отказа.
+        // The client may refine the reason, but only within the refusal dictionary.
         let reason = match reason {
             Some(Reason::Busy) => Reason::Busy,
             _ => Reason::Declined,
@@ -807,7 +807,7 @@ impl Inner {
         let Some(call) = self.participant_call(from, call_id) else {
             return fx;
         };
-        // §7.4: разрешён в любом статусе — trickle ICE начинается до ответа.
+        // §7.4: allowed in any status — trickle ICE starts before the answer.
         let Some(peer) = call.peer_of(from).cloned() else {
             return fx;
         };
@@ -818,7 +818,7 @@ impl Inner {
     fn connected(&mut self, from: &UserId, call_id: CallId) -> Effects {
         let fx = Effects::default();
         let Some(call) = self.calls.get(&call_id) else {
-            return fx; // §7.4: игнорировать
+            return fx; // §7.4: ignore
         };
         if call.peer_of(from).is_none() {
             return fx;
@@ -832,15 +832,15 @@ impl Inner {
                 }
                 tracing::info!(%call_id, setup_ms = elapsed.as_millis() as u64, "media established");
             }
-            // Второй `connected` (от второй стороны) — норма, ничего не делаем.
+            // A second `connected` (from the other side) is normal, we do nothing.
             CallStatus::Active => {}
             _ => tracing::debug!(%call_id, %from, "connected in a pre-answer state, ignored"),
         }
         fx
     }
 
-    /// §7.4: `hangup` идемпотентен — приходит дважды в норме и не должен
-    /// порождать ошибок.
+    /// §7.4: `hangup` is idempotent — it normally arrives twice and must not
+    /// produce errors.
     fn hangup(&mut self, from: &UserId, call_id: CallId) -> Effects {
         let fx = Effects::default();
         let Some(call) = self.calls.get(&call_id) else {
@@ -850,8 +850,8 @@ impl Inner {
             return fx;
         };
 
-        // §9.5: звонящий положил трубку до ответа — это отмена, не завершение.
-        // Передумать можно и пока абонента ещё будят (§14).
+        // §9.5: the caller hung up before the answer — that is a cancel, not an end.
+        // Changing one's mind is allowed while the subscriber is still being woken (§14).
         let reason = if role == Role::Caller
             && matches!(
                 call.status,
@@ -865,10 +865,10 @@ impl Inner {
         fx
     }
 
-    // --- таймеры (§11)
+    // --- timers (§11)
 
-    /// Срабатывание таймера статуса. Если `generation` изменился — звонок
-    /// успел уйти дальше, таймер молча умирает.
+    /// A status timer firing. If `generation` changed, the call has already moved
+    /// on and the timer dies quietly.
     pub fn expire_call(&mut self, call_id: CallId, generation: u64) {
         let Some(call) = self.calls.get(&call_id) else {
             return;
@@ -878,11 +878,11 @@ impl Inner {
         }
         match call.status {
             CallStatus::Connecting => {
-                // §9.7: главный сигнал о поломке coturn.
+                // §9.7: the main signal that coturn is broken.
                 tracing::warn!(%call_id, "ICE did not converge within CONNECT_TIMEOUT_SECS");
             }
-            // §14: пуш ушёл, но телефон так и не подключился. Для звонящего
-            // это «абонент недоступен», а не «не взял трубку».
+            // §14: the push went out but the phone never connected. For the caller
+            // that is "subscriber unreachable", not "did not pick up".
             CallStatus::Waking => {
                 tracing::info!(%call_id, "push wake timed out");
                 self.end_call(call_id, Reason::Unreachable);
@@ -893,24 +893,24 @@ impl Inner {
         self.end_call(call_id, Reason::Timeout);
     }
 
-    /// Срабатывание grace-таймера (§10).
+    /// A grace timer firing (§10).
     pub fn expire_offline(&mut self, user: &UserId, offline_gen: u64) {
         let Some(entry) = self.users.get(user) else {
             return;
         };
         if entry.conn.is_some() || entry.offline_gen != offline_gen {
-            return; // вернулся или уже другая эпоха
+            return; // they came back, or this is a different epoch already
         }
         let state = entry.state;
         if let UserState::Busy(call_id) = state {
             tracing::info!(%user, %call_id, "peer did not come back within the grace period");
             self.end_call(call_id, Reason::PeerOffline);
         }
-        // end_call уберёт офлайн-пользователя из реестра; на всякий случай:
+        // end_call removes the offline user from the registry; just in case:
         self.gc_user(user);
     }
 
-    /// Все звонки завершаются, всем соединениям отправляется `closed`.
+    /// Every call ends and every connection is sent `closed`.
     pub fn shutdown(&mut self) {
         let call_ids: Vec<CallId> = self.calls.keys().copied().collect();
         for call_id in call_ids {
@@ -928,9 +928,9 @@ impl Inner {
         self.users.clear();
     }
 
-    // --- служебное
+    // --- housekeeping
 
-    /// Звонок, в котором `user` — участник. Иначе клиенту уходит `unknown_call`.
+    /// The call `user` takes part in. Otherwise the client gets `unknown_call`.
     fn participant_call(&self, user: &UserId, call_id: CallId) -> Option<&Call> {
         match self.calls.get(&call_id) {
             Some(call) if call.peer_of(user).is_some() => Some(call),
@@ -946,7 +946,7 @@ impl Inner {
         }
     }
 
-    /// Смена статуса + инкремент `generation`. Возвращает новый `generation`.
+    /// A status change plus a `generation` bump. Returns the new `generation`.
     fn advance(&mut self, call_id: CallId, status: CallStatus) -> u64 {
         let call = self
             .calls
@@ -979,8 +979,8 @@ impl Inner {
             "call ended"
         );
 
-        // `ended` уходит обеим сторонам, включая инициатора: так завершение
-        // остаётся идемпотентным и клиенту не нужно гадать.
+        // `ended` goes to both sides, the initiator included: that keeps ending
+        // idempotent and leaves the client nothing to guess.
         for user in [&call.caller, &call.callee] {
             if let Some(entry) = self.users.get_mut(user)
                 && entry.state == UserState::Busy(call.id)
@@ -998,8 +998,8 @@ impl Inner {
         }
     }
 
-    /// Офлайн-пользователь вне звонка реестру не нужен — иначе утечка записей
-    /// (последний пункт §16).
+    /// An offline user outside a call is of no use to the registry — otherwise
+    /// records leak (the last item of §16).
     fn gc_user(&mut self, user: &UserId) {
         if let Some(entry) = self.users.get(user)
             && entry.conn.is_none()
@@ -1009,7 +1009,7 @@ impl Inner {
         }
     }
 
-    // --- лимиты (§13)
+    // --- limits (§13)
 
     fn charge_invite(&mut self, user: &UserId) -> bool {
         let Some(entry) = self.users.get_mut(user) else {
@@ -1063,7 +1063,7 @@ fn prune(window: &mut VecDeque<Instant>, now: Instant, span: Duration) {
 
 // ----------------------------------------------------------------- Registry
 
-/// Асинхронная обёртка: один мьютекс на всё (§12.2) плюс запуск эффектов.
+/// The async wrapper: one mutex for everything (§12.2) plus running the effects.
 pub struct Registry {
     inner: Mutex<Inner>,
     cfg: Arc<Config>,
@@ -1097,12 +1097,12 @@ impl Registry {
         self.inner.lock().await.users_snapshot()
     }
 
-    /// Регистрирует соединение и отправляет `ready` — первое сообщение после
-    /// апгрейда (§6.2).
+    /// Registers the connection and sends `ready` — the first message after the
+    /// upgrade (§6.2).
     ///
-    /// Следом, если абонента будили пушем, уходит придержанное приглашение
-    /// (§14). Порядок держится тем, что `ready` кладётся в канал напрямую,
-    /// а `incoming` — уже через реестр, и оба под одним мьютексом.
+    /// If the subscriber was woken by push, the held invitation follows (§14).
+    /// The order holds because `ready` is put into the channel directly while
+    /// `incoming` goes through the registry, both under the same mutex.
     pub async fn connect(
         self: &Arc<Self>,
         user: &UserId,
@@ -1132,11 +1132,11 @@ impl Registry {
     }
 
     pub async fn handle(self: &Arc<Self>, user: &UserId, conn_id: ConnId, msg: ClientMsg) {
-        // За справочником стоит SQLite, а мьютекс реестра — один на все
-        // звонки сервера. Спроси мы справочник внутри `Inner::invite`,
-        // занятая база (в неё пишет `justcallctl`) останавливала бы не один
-        // `invite`, а вообще всё: сигналинг идущих разговоров в том числе.
-        // Поэтому ответ добывается заранее и снаружи.
+        // SQLite stands behind the directory, and the registry mutex is one for
+        // every call on the server. Were we to ask the directory inside
+        // `Inner::invite`, a busy database (`justcallctl` is writing to it) would
+        // stall not one `invite` but everything, the signalling of ongoing
+        // conversations included. So the answer is fetched in advance, outside.
         let lookup = match &msg {
             ClientMsg::Invite { to, .. } => self.lookup(user, to).await,
             _ => Lookup::default(),
@@ -1149,15 +1149,16 @@ impl Registry {
         self.spawn_effects(fx);
     }
 
-    /// Запрос к справочнику в блокирующем пуле.
+    /// A directory query in the blocking pool.
     ///
-    /// Цена — лишний запрос к базе на `invite`, который отказал бы и по
-    /// лимиту: раньше `charge_invite` успевал отсечь его до всякого чтения.
-    /// Запросов не больше, чем сообщений от соединения (§13), а чтение по
-    /// индексу стоит микросекунды, так что размен честный.
+    /// The price is an extra database query on an `invite` that would have been
+    /// refused by the rate limit anyway: `charge_invite` used to cut it off before
+    /// any read. There are no more queries than messages from a connection (§13),
+    /// and an indexed read costs microseconds, so the trade is fair.
     ///
-    /// Оба вопроса — за один заход в пул: они всегда нужны вместе, а второй
-    /// поход к той же базе стоил бы ещё одного ожидания мьютекса SQLite.
+    /// Both questions in a single trip to the pool: they are always needed
+    /// together, and a second trip to the same database would cost another wait
+    /// on the SQLite mutex.
     async fn lookup(&self, from: &UserId, to: &UserId) -> Lookup {
         let directory = Arc::clone(&self.directory);
         let (from, to) = (from.clone(), to.clone());
@@ -1165,8 +1166,8 @@ impl Registry {
             let sees = directory.sees(&from, &to);
             Lookup {
                 sees,
-                // Невидимому абоненту `invite` откажут в любом случае —
-                // читать его токены незачем.
+                // An invisible subscriber's `invite` is refused either way — there
+                // is no point reading their tokens.
                 wakeable: sees && directory.wakeable(&to),
             }
         })
@@ -1217,7 +1218,7 @@ impl Registry {
     }
 }
 
-// -------------------------------------------------------------------- тесты
+// -------------------------------------------------------------------- tests
 
 #[cfg(test)]
 mod tests;

@@ -1,19 +1,19 @@
-//! Администрирование сервера: пользователи, живые звонки, присутствие.
+//! Server administration: users, live calls, presence.
 //!
-//! Разделение намеренное:
+//! The split is deliberate:
 //!
-//! * `user …` и `invite …` работают с базой **напрямую**, без сервера. Значит,
-//!   первого администратора можно завести на пустой системе, а у записи в
-//!   хранилище нет сетевой поверхности вообще. Одновременную работу с сервером
-//!   разруливает сама SQLite.
-//! * `calls`, `online`, `status` спрашивают **работающий сервер**: живые звонки
-//!   существуют только в его памяти и больше нигде.
+//! * `user …` and `invite …` work on the database **directly**, without the
+//!   server. That means the first administrator can be created on an empty
+//!   system, and writing to the store has no network surface at all. SQLite
+//!   itself sorts out concurrent work with the server.
+//! * `calls`, `online`, `status` ask a **running server**: live calls exist only
+//!   in its memory and nowhere else.
 
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use justcall::auth::UserId;
-use justcall::config::DEFAULT_USERS_DB;
+use justcall::config::{DEFAULT_DOMAIN, DEFAULT_USERS_DB, public_url_from};
 use justcall::store::{self, Phone, Role, Store};
 use serde::Deserialize;
 
@@ -21,7 +21,7 @@ use serde::Deserialize;
 #[command(
     name = "justcallctl",
     version,
-    about = "Администрирование сигналинг-сервера justcall",
+    about = "Administration of the justcall signalling server",
     disable_help_subcommand = true
 )]
 struct Cli {
@@ -31,42 +31,42 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Пользователи: работа с файлом хранилища, сервер не нужен
+    /// Users: works on the store file, no server needed
     #[command(subcommand)]
     User(UserCommand),
-    /// Приглашения: ссылки, по которым человек заводит себе учётную запись
+    /// Invites: links a person creates an account with
     #[command(subcommand)]
     Invite(InviteCommand),
-    /// Активные звонки на работающем сервере
+    /// Active calls on a running server
     Calls(Remote),
-    /// Кто сейчас подключён
+    /// Who is connected right now
     Online(Remote),
-    /// Звонки и присутствие одним экраном
+    /// Calls and presence on one screen
     Status(Remote),
 }
 
 #[derive(Subcommand)]
 enum UserCommand {
-    /// Завести пользователя
+    /// Create a user
     Add {
         login: String,
-        /// Роль admin: доступ к `calls`/`online`/`status`
+        /// The admin role: access to `calls`/`online`/`status`
         #[arg(long)]
         admin: bool,
-        /// Пароль. Без флага — безэховый запрос с подтверждением
+        /// The password. Without the flag — a silent prompt with confirmation
         #[arg(long, env = "JUSTCALL_NEW_PASSWORD", hide_env_values = true)]
         password: Option<String>,
         #[command(flatten)]
         store: StoreArg,
     },
-    /// Список пользователей
+    /// List the users
     List {
         #[arg(long)]
         json: bool,
         #[command(flatten)]
         store: StoreArg,
     },
-    /// Сменить пароль
+    /// Change a password
     Passwd {
         login: String,
         #[arg(long, env = "JUSTCALL_NEW_PASSWORD", hide_env_values = true)]
@@ -74,18 +74,18 @@ enum UserCommand {
         #[command(flatten)]
         store: StoreArg,
     },
-    /// Показать, задать или снять номер: по нему абоненты находят друг друга
+    /// Show, set or clear the number subscribers find each other by
     Phone {
         login: String,
-        /// Новый номер. Без него — показать текущий
+        /// The new number. Without it — show the current one
         number: Option<String>,
-        /// Снять номер: абонент пропадёт из справочников
+        /// Clear the number: the subscriber vanishes from every directory
         #[arg(long, conflicts_with = "number")]
         clear: bool,
         #[command(flatten)]
         store: StoreArg,
     },
-    /// Сменить роль
+    /// Change the role
     Role {
         login: String,
         #[arg(value_parser = ["user", "admin"])]
@@ -93,19 +93,19 @@ enum UserCommand {
         #[command(flatten)]
         store: StoreArg,
     },
-    /// Заблокировать: вход запрещён, действующие токены перестают работать
+    /// Disable: signing in is refused and existing tokens stop working
     Disable {
         login: String,
         #[command(flatten)]
         store: StoreArg,
     },
-    /// Снять блокировку
+    /// Re-enable
     Enable {
         login: String,
         #[command(flatten)]
         store: StoreArg,
     },
-    /// Удалить пользователя
+    /// Delete a user
     Rm {
         login: String,
         #[command(flatten)]
@@ -115,31 +115,32 @@ enum UserCommand {
 
 #[derive(Subcommand)]
 enum InviteCommand {
-    /// Выпустить ссылку-приглашение
+    /// Issue an invite link
     Create {
-        /// Срок действия: 48h, 30m, 7d или просто секунды
+        /// The lifetime: 48h, 30m, 7d or plain seconds
         #[arg(long, default_value = "48h")]
         ttl: String,
-        /// Роль будущего пользователя
+        /// The role of the future user
         #[arg(long, value_parser = ["user", "admin"], default_value = "user")]
         role: String,
-        /// Кто выпускает — попадёт в историю приглашения
+        /// Who issues it — goes into the invite history
         #[arg(long, env = "JUSTCALL_ADMIN", default_value = "root")]
         by: String,
-        /// Внешний адрес сервера, из которого собирается ссылка
-        #[arg(long, env = "PUBLIC_URL", default_value = "http://127.0.0.1:8080")]
-        url: String,
+        /// The server domain — the link is built from it. Usually taken from
+        /// `.env`, the same place the server reads it from
+        #[arg(long, env = "DOMAIN", default_value = DEFAULT_DOMAIN)]
+        domain: String,
         #[command(flatten)]
         store: StoreArg,
     },
-    /// Показать выпущенные приглашения
+    /// Show the issued invites
     List {
         #[arg(long)]
         json: bool,
         #[command(flatten)]
         store: StoreArg,
     },
-    /// Отозвать приглашение по идентификатору из `invite list`
+    /// Revoke an invite by the identifier from `invite list`
     Revoke {
         id: String,
         #[command(flatten)]
@@ -149,23 +150,23 @@ enum InviteCommand {
 
 #[derive(Args)]
 struct StoreArg {
-    /// База данных пользователей
+    /// The user database
     #[arg(long, env = "USERS_DB", default_value = DEFAULT_USERS_DB)]
     users_db: String,
 }
 
 #[derive(Args)]
 struct Remote {
-    /// Адрес сервера
+    /// The server address
     #[arg(long, env = "JUSTCALL_URL", default_value = "http://127.0.0.1:8080")]
     url: String,
-    /// Логин администратора
+    /// The administrator's login
     #[arg(long, env = "JUSTCALL_ADMIN")]
     login: Option<String>,
-    /// Пароль администратора. Без флага — безэховый запрос
+    /// The administrator's password. Without the flag — a silent prompt
     #[arg(long, env = "JUSTCALL_PASSWORD", hide_env_values = true)]
     password: Option<String>,
-    /// Готовый JWT вместо пары логин/пароль
+    /// A ready JWT instead of a login/password pair
     #[arg(long, env = "JUSTCALL_TOKEN", hide_env_values = true)]
     token: Option<String>,
     #[arg(long)]
@@ -173,14 +174,14 @@ struct Remote {
 }
 
 fn main() -> ExitCode {
-    // Чтобы `USERS_FILE` и `JUSTCALL_URL` подхватывались из того же .env,
-    // что и у сервера.
+    // So that `USERS_FILE` and `JUSTCALL_URL` are picked up from the same .env
+    // the server uses.
     let _ = dotenvy::dotenv();
 
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("ошибка: {err}");
+            eprintln!("error: {err}");
             ExitCode::FAILURE
         }
     }
@@ -222,7 +223,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 }
 
-// ------------------------------------------------------------- пользователи
+// ------------------------------------------------------------------- users
 
 fn user(cmd: UserCommand) -> Result<(), String> {
     match cmd {
@@ -241,7 +242,7 @@ fn user(cmd: UserCommand) -> Result<(), String> {
             open(&store)?
                 .add(user.clone(), &password, role)
                 .map_err(str_err)?;
-            println!("создан {user} ({})", role.as_str());
+            println!("created {user} ({})", role.as_str());
             Ok(())
         }
 
@@ -261,12 +262,12 @@ fn user(cmd: UserCommand) -> Result<(), String> {
                 return print_json(&rows);
             }
             if users.is_empty() {
-                println!("пользователей нет ({})", st.path().display());
+                println!("no users ({})", st.path().display());
                 return Ok(());
             }
             println!(
-                "{:<24} {:<7} {:<9} {:<16} СОЗДАН (UTC)",
-                "ЛОГИН", "РОЛЬ", "СТАТУС", "НОМЕР"
+                "{:<24} {:<7} {:<9} {:<16} CREATED (UTC)",
+                "LOGIN", "ROLE", "STATUS", "PHONE"
             );
             for (id, record) in &users {
                 println!(
@@ -274,9 +275,9 @@ fn user(cmd: UserCommand) -> Result<(), String> {
                     id,
                     record.role.as_str(),
                     if record.disabled {
-                        "блок"
+                        "disabled"
                     } else {
-                        "активен"
+                        "active"
                     },
                     match &record.phone {
                         Some(phone) => phone.as_str(),
@@ -301,7 +302,7 @@ fn user(cmd: UserCommand) -> Result<(), String> {
             open(&store)?
                 .set_password(&user, &password)
                 .map_err(str_err)?;
-            println!("пароль {user} изменён; выданные ранее токены больше не действуют");
+            println!("password of {user} changed; previously issued tokens no longer work");
             Ok(())
         }
 
@@ -321,19 +322,19 @@ fn user(cmd: UserCommand) -> Result<(), String> {
                         .ok_or(format!("no such user: {user}"))?;
                     match record.phone {
                         Some(phone) => println!("{user}: {phone}"),
-                        None => println!("{user}: номер не задан"),
+                        None => println!("{user}: no phone number set"),
                     }
                 }
                 (Some(raw), _) => {
-                    // Владение номером не проверяется нигде: и здесь тоже —
-                    // администратор вписывает то, что ему сказали.
-                    let phone = Phone::new(&raw).map_err(|msg| format!("номер: {msg}"))?;
+                    // Ownership of a number is verified nowhere, here included —
+                    // the administrator writes down whatever they were told.
+                    let phone = Phone::new(&raw).map_err(|msg| format!("phone: {msg}"))?;
                     st.set_phone(&user, Some(&phone)).map_err(str_err)?;
-                    println!("номер {user}: {phone}");
+                    println!("phone of {user}: {phone}");
                 }
                 (None, true) => {
                     st.set_phone(&user, None).map_err(str_err)?;
-                    println!("номер {user} снят: его больше никто не видит");
+                    println!("phone of {user} cleared: nobody sees them any more");
                 }
             }
             Ok(())
@@ -347,28 +348,28 @@ fn user(cmd: UserCommand) -> Result<(), String> {
                 Role::User
             };
             open(&store)?.set_role(&user, role).map_err(str_err)?;
-            println!("{user} теперь {}", role.as_str());
+            println!("{user} is now {}", role.as_str());
             Ok(())
         }
 
         UserCommand::Disable { login, store } => {
             let user = parse_login(&login)?;
             open(&store)?.set_disabled(&user, true).map_err(str_err)?;
-            println!("{user} заблокирован");
+            println!("{user} disabled");
             Ok(())
         }
 
         UserCommand::Enable { login, store } => {
             let user = parse_login(&login)?;
             open(&store)?.set_disabled(&user, false).map_err(str_err)?;
-            println!("{user} разблокирован");
+            println!("{user} enabled");
             Ok(())
         }
 
         UserCommand::Rm { login, store } => {
             let user = parse_login(&login)?;
             open(&store)?.remove(&user).map_err(str_err)?;
-            println!("{user} удалён");
+            println!("{user} deleted");
             Ok(())
         }
     }
@@ -378,7 +379,7 @@ fn open(arg: &StoreArg) -> Result<Store, String> {
     Store::open(&arg.users_db).map_err(str_err)
 }
 
-// -------------------------------------------------------------- приглашения
+// ------------------------------------------------------------------ invites
 
 fn invite(cmd: InviteCommand) -> Result<(), String> {
     match cmd {
@@ -386,7 +387,7 @@ fn invite(cmd: InviteCommand) -> Result<(), String> {
             ttl,
             role,
             by,
-            url,
+            domain,
             store,
         } => {
             let ttl_secs = parse_ttl(&ttl)?;
@@ -401,11 +402,11 @@ fn invite(cmd: InviteCommand) -> Result<(), String> {
                 .create_invite(&by, role, ttl_secs)
                 .map_err(str_err)?;
 
-            // Токен в якоре: браузер не отправляет фрагмент серверу, поэтому
-            // ссылка не осядет в логах прокси и в Referer.
-            println!("{}/i#{token}", url.trim_end_matches('/'));
+            // The token is in the fragment: a browser never sends it to the
+            // server, so the link settles in neither proxy logs nor Referer.
+            println!("{}/i#{token}", public_url_from(&domain));
             eprintln!(
-                "действует {}, роль {}, показать ссылку повторно нельзя",
+                "valid for {}, role {}, the link cannot be shown again",
                 ttl,
                 role.as_str()
             );
@@ -433,12 +434,12 @@ fn invite(cmd: InviteCommand) -> Result<(), String> {
                 return print_json(&rows);
             }
             if invites.is_empty() {
-                println!("приглашений нет");
+                println!("no invites");
                 return Ok(());
             }
             println!(
-                "{:<14} {:<14} {:<7} {:<10} ИСТЕКАЕТ / КЕМ ИСПОЛЬЗОВАНО",
-                "ID", "СОСТОЯНИЕ", "РОЛЬ", "ВЫПУСТИЛ"
+                "{:<14} {:<14} {:<7} {:<10} EXPIRES / USED BY",
+                "ID", "STATE", "ROLE", "ISSUED BY"
             );
             for (id, inv) in &invites {
                 let tail = match &inv.used_by {
@@ -459,13 +460,13 @@ fn invite(cmd: InviteCommand) -> Result<(), String> {
 
         InviteCommand::Revoke { id, store } => {
             let revoked = open(&store)?.revoke_invite(&id).map_err(str_err)?;
-            println!("приглашение {} отозвано", store::short_id(&revoked));
+            println!("invite {} revoked", store::short_id(&revoked));
             Ok(())
         }
     }
 }
 
-/// `48h`, `30m`, `7d` или голые секунды.
+/// `48h`, `30m`, `7d` or bare seconds.
 fn parse_ttl(raw: &str) -> Result<u64, String> {
     let raw = raw.trim();
     let (value, multiplier) = match raw.chars().last() {
@@ -475,11 +476,11 @@ fn parse_ttl(raw: &str) -> Result<u64, String> {
         Some('d') => (&raw[..raw.len() - 1], 86_400),
         _ => (raw, 1),
     };
-    let value: u64 = value
-        .parse()
-        .map_err(|_| format!("не разобрать срок {raw:?}: ожидается 48h, 30m, 7d или секунды"))?;
+    let value: u64 = value.parse().map_err(|_| {
+        format!("cannot parse the lifetime {raw:?}: expected 48h, 30m, 7d or seconds")
+    })?;
     if value == 0 {
-        return Err("срок действия должен быть больше нуля".into());
+        return Err("the lifetime has to be greater than zero".into());
     }
     Ok(value * multiplier)
 }
@@ -492,20 +493,20 @@ fn now_unix() -> u64 {
 }
 
 fn parse_login(login: &str) -> Result<UserId, String> {
-    UserId::new(login).map_err(|msg| format!("логин {login:?} не годится: {msg}"))
+    UserId::new(login).map_err(|msg| format!("the login {login:?} will not do: {msg}"))
 }
 
 fn ask_new_password() -> Result<String, String> {
-    let first = rpassword::prompt_password("пароль: ").map_err(str_err)?;
-    let again = rpassword::prompt_password("ещё раз: ").map_err(str_err)?;
+    let first = rpassword::prompt_password("password: ").map_err(str_err)?;
+    let again = rpassword::prompt_password("again: ").map_err(str_err)?;
     if first != again {
-        return Err("пароли не совпадают".into());
+        return Err("the passwords do not match".into());
     }
     justcall::store::check_password(&first).map_err(str_err)?;
     Ok(first)
 }
 
-// ------------------------------------------------------------ живое состояние
+// ------------------------------------------------------------------ live state
 
 #[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -562,7 +563,7 @@ fn fetch<T: for<'de> Deserialize<'de>>(remote: &Remote, path: &str) -> Result<T,
     response
         .body_mut()
         .read_json::<T>()
-        .map_err(|err| format!("не разобрать ответ {url}: {err}"))
+        .map_err(|err| format!("cannot parse the {url} response: {err}"))
 }
 
 fn admin_token(remote: &Remote) -> Result<String, String> {
@@ -572,10 +573,10 @@ fn admin_token(remote: &Remote) -> Result<String, String> {
     let login = remote
         .login
         .clone()
-        .ok_or("нужен --login администратора (или --token)")?;
+        .ok_or("an administrator --login is required (or --token)")?;
     let password = match &remote.password {
         Some(p) => p.clone(),
-        None => rpassword::prompt_password(format!("пароль {login}: ")).map_err(str_err)?,
+        None => rpassword::prompt_password(format!("password for {login}: ")).map_err(str_err)?,
     };
 
     let url = format!("{}/auth/login", remote.url.trim_end_matches('/'));
@@ -585,43 +586,40 @@ fn admin_token(remote: &Remote) -> Result<String, String> {
     let body: TokenResponse = response
         .body_mut()
         .read_json()
-        .map_err(|err| format!("не разобрать ответ {url}: {err}"))?;
+        .map_err(|err| format!("cannot parse the {url} response: {err}"))?;
     Ok(body.token)
 }
 
-/// Сообщение сервера полезнее, чем «HTTP 401», поэтому тело ошибки читается.
+/// The server message is more useful than "HTTP 401", so the error body is read.
 fn http_error(url: &str, err: ureq::Error) -> String {
     match err {
         ureq::Error::StatusCode(code) => match code {
-            401 => format!("{url}: неверный логин или пароль (401)"),
-            403 => format!("{url}: нужна роль admin (403)"),
-            429 => format!("{url}: слишком много попыток входа (429)"),
+            401 => format!("{url}: wrong login or password (401)"),
+            403 => format!("{url}: the admin role is required (403)"),
+            429 => format!("{url}: too many sign-in attempts (429)"),
             other => format!("{url}: HTTP {other}"),
         },
         other => format!("{url}: {other}"),
     }
 }
 
-// ---------------------------------------------------------------------- вывод
+// --------------------------------------------------------------------- output
 
 fn print_users(users: &UsersResponse) {
-    println!(
-        "ПОЛЬЗОВАТЕЛИ: {} всего, {} онлайн",
-        users.count, users.online
-    );
+    println!("USERS: {} total, {} online", users.count, users.online);
     if users.users.is_empty() {
         return;
     }
-    println!("{:<24} {:<7} {:<9} ЗВОНОК", "ЛОГИН", "РОЛЬ", "СЕТЬ");
+    println!("{:<24} {:<7} {:<9} CALL", "LOGIN", "ROLE", "NET");
     for u in &users.users {
         println!(
             "{:<24} {:<7} {:<9} {}",
             u.user_id,
             u.role.as_deref().unwrap_or("—"),
             match (u.online, u.disabled) {
-                (_, true) => "блок",
-                (true, _) => "онлайн",
-                (false, _) => "офлайн",
+                (_, true) => "disabled",
+                (true, _) => "online",
+                (false, _) => "offline",
             },
             u.call_id.as_deref().unwrap_or("—")
         );
@@ -629,13 +627,13 @@ fn print_users(users: &UsersResponse) {
 }
 
 fn print_calls(calls: &CallsResponse) {
-    println!("ЗВОНКИ: {}", calls.count);
+    println!("CALLS: {}", calls.count);
     if calls.calls.is_empty() {
         return;
     }
     println!(
-        "{:<38} {:<12} {:<12} {:<12} {:<9} РАЗГОВОР",
-        "CALLID", "ОТ", "КОМУ", "СТАТУС", "ВСЕГО"
+        "{:<38} {:<12} {:<12} {:<12} {:<9} TALK",
+        "CALLID", "FROM", "TO", "STATUS", "TOTAL"
     );
     for c in &calls.calls {
         let who = |name: &str, online: bool| {
@@ -660,7 +658,7 @@ fn print_calls(calls: &CallsResponse) {
         .iter()
         .any(|c| !c.caller_online || !c.callee_online)
     {
-        println!("\n* — участник сейчас офлайн, идёт отсчёт RECONNECT_GRACE_SECS");
+        println!("\n* — this participant is offline, RECONNECT_GRACE_SECS is running");
     }
 }
 
@@ -675,7 +673,7 @@ fn fmt_ms(ms: u64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-/// Дата без внешних зависимостей: алгоритм Хоуарда-Хиненанта, UTC.
+/// A date with no external dependencies: the Howard Hinnant algorithm, UTC.
 fn fmt_unix(ts: u64) -> String {
     let days = (ts / 86_400) as i64;
     let secs_of_day = ts % 86_400;

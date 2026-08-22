@@ -4,7 +4,7 @@ use super::*;
 
 const PASSWORD: &str = "correct horse battery";
 
-/// Уникальный путь во временном каталоге: тесты идут параллельно.
+/// A unique path in the temporary directory: the tests run in parallel.
 fn temp_path(tag: &str) -> PathBuf {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -17,7 +17,7 @@ fn temp_path(tag: &str) -> PathBuf {
     path
 }
 
-/// Убирает базу вместе с журналами WAL.
+/// Removes the database along with the WAL journals.
 fn cleanup(path: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
@@ -30,7 +30,7 @@ fn uid(s: &str) -> UserId {
     UserId::new(s).expect("valid login")
 }
 
-/// Учётные данные только что заведённого пользователя: версия пароля 1.
+/// The credentials of a freshly created user: password version 1.
 fn fresh(role: Role) -> Credentials {
     Credentials {
         role,
@@ -38,7 +38,7 @@ fn fresh(role: Role) -> Credentials {
     }
 }
 
-/// alice (обычный) и root (админ) в базе в памяти.
+/// alice (regular) and root (admin) in an in-memory database.
 fn seeded() -> Store {
     let store = Store::in_memory().expect("in-memory store");
     store.add(uid("alice"), PASSWORD, Role::User).unwrap();
@@ -46,7 +46,7 @@ fn seeded() -> Store {
     store
 }
 
-// -------------------------------------------------------------------- пароли
+// ----------------------------------------------------------------- passwords
 
 #[test]
 fn hash_verifies_only_the_right_password() {
@@ -60,7 +60,7 @@ fn hash_verifies_only_the_right_password() {
 fn hash_is_salted() {
     let a = hash_password(PASSWORD).unwrap();
     let b = hash_password(PASSWORD).unwrap();
-    assert_ne!(a, b, "одинаковые пароли обязаны давать разные хеши");
+    assert_ne!(a, b, "identical passwords must produce different hashes");
 }
 
 #[test]
@@ -72,11 +72,11 @@ fn plaintext_never_appears_in_the_hash() {
 
 #[test]
 fn password_policy() {
-    assert!(check_password("1234567").is_err(), "короткий");
+    assert!(check_password("1234567").is_err(), "too short");
     assert!(check_password("12345678").is_ok());
     assert!(
         check_password(&"x".repeat(MAX_PASSWORD_LEN + 1)).is_err(),
-        "длинный"
+        "too long"
     );
     assert!(matches!(
         hash_password("short"),
@@ -86,10 +86,10 @@ fn password_policy() {
 
 #[test]
 fn broken_hash_does_not_panic() {
-    assert!(!verify_password("не хеш вовсе", PASSWORD));
+    assert!(!verify_password("not a hash at all", PASSWORD));
 }
 
-// ------------------------------------------------------------- пользователи
+// ----------------------------------------------------------------- users
 
 #[test]
 fn add_list_and_remove() {
@@ -102,7 +102,7 @@ fn add_list_and_remove() {
         Err(StoreError::AlreadyExists { .. })
     ));
 
-    // Список отсортирован по логину: на это опирается и справочник, и CLI.
+    // The list is sorted by login: both the directory and the CLI rely on it.
     let logins: Vec<String> = store
         .list()
         .unwrap()
@@ -120,8 +120,8 @@ fn add_list_and_remove() {
     assert!(store.get(&uid("alice")).unwrap().is_none());
 }
 
-/// Их ровно один, и он главный: второго `add` с `--admin` не пройдёт, пока
-/// первый на месте, а без него — заводится как обычно.
+/// There is exactly one, and they are in charge: a second `add` with `--admin`
+/// fails while the first is in place, and succeeds as usual once they are gone.
 #[test]
 fn only_one_admin_is_allowed() {
     let store = seeded(); // alice: user, root: admin
@@ -130,7 +130,10 @@ fn only_one_admin_is_allowed() {
         store.add(uid("carol"), PASSWORD, Role::Admin),
         Err(StoreError::AdminAlreadyExists)
     ));
-    assert!(store.get(&uid("carol")).unwrap().is_none(), "не завёлся");
+    assert!(
+        store.get(&uid("carol")).unwrap().is_none(),
+        "was not created"
+    );
 
     assert!(matches!(
         store.set_role(&uid("alice"), Role::Admin),
@@ -138,10 +141,10 @@ fn only_one_admin_is_allowed() {
     ));
     assert_eq!(store.get(&uid("alice")).unwrap().unwrap().role, Role::User);
 
-    // Переназначение той же роли тому же человеку — не второй админ.
+    // Reassigning the same role to the same person is not a second admin.
     store.set_role(&uid("root"), Role::Admin).unwrap();
 
-    // Понижение освобождает место для другого.
+    // A demotion frees the seat for somebody else.
     store.set_role(&uid("root"), Role::User).unwrap();
     store.set_role(&uid("alice"), Role::Admin).unwrap();
     assert_eq!(store.get(&uid("alice")).unwrap().unwrap().role, Role::Admin);
@@ -203,7 +206,7 @@ fn a_new_database_is_private() {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "права {:o}", mode & 0o777);
+        assert_eq!(mode & 0o777, 0o600, "mode {:o}", mode & 0o777);
     }
 
     cleanup(&path);
@@ -244,7 +247,7 @@ fn verifying_credentials() {
     assert_eq!(
         store.verify(&uid("nobody"), PASSWORD),
         Verdict::BadCredentials,
-        "несуществующий логин неотличим от неверного пароля"
+        "a non-existent login is indistinguishable from a wrong password"
     );
 }
 
@@ -254,7 +257,7 @@ fn disabled_user_is_rejected_but_only_with_the_right_password() {
     store.set_disabled(&uid("alice"), true).unwrap();
 
     assert_eq!(store.verify(&uid("alice"), PASSWORD), Verdict::Disabled);
-    // Иначе по ответу видно, что учётная запись существует.
+    // Otherwise the answer reveals that the account exists.
     assert_eq!(
         store.verify(&uid("alice"), "wrong"),
         Verdict::BadCredentials
@@ -267,11 +270,11 @@ fn changing_a_password_bumps_the_version() {
     assert_eq!(
         store.get(&uid("alice")).unwrap().unwrap().password_version,
         1,
-        "версия ставится при заведении"
+        "the version is set at creation"
     );
 
-    // Счётчик, а не время: смена пароля обязана менять версию даже в ту же
-    // секунду, в которую был выдан токен.
+    // A counter, not a timestamp: a password change must bump the version even in
+    // the same second the token was issued.
     store
         .set_password(&uid("alice"), "another-password")
         .unwrap();
@@ -292,13 +295,13 @@ fn changing_a_password_bumps_the_version() {
     );
 }
 
-// --------------------------------------------------------- номера и контакты
+// -------------------------------------------------------- numbers and contacts
 
 fn phone(raw: &str) -> Phone {
     Phone::new(raw).expect("valid phone")
 }
 
-/// Двое, вписавшие номера друг друга, — минимальная рабочая конфигурация.
+/// Two people who wrote each other's numbers down — the minimal working setup.
 fn acquainted() -> Store {
     let store = seeded();
     store.add(uid("bob"), PASSWORD, Role::User).unwrap();
@@ -321,10 +324,10 @@ fn acquainted() -> Store {
 fn a_phone_number_is_only_its_digits() {
     assert_eq!(phone("+7 (900) 123-45-67").as_str(), "79001234567");
     assert_eq!(phone("79001234567"), phone("+7 900 123 45 67"));
-    // Буквы означают, что человек ввёл не номер: выкидывать их молча нельзя.
+    // Letters mean the person typed something that is not a number: not to be dropped.
     assert!(Phone::new("+7 900 ALO-CALL").is_err());
-    assert!(Phone::new("1234").is_err(), "слишком коротко");
-    assert!(Phone::new(&"9".repeat(21)).is_err(), "слишком длинно");
+    assert!(Phone::new("1234").is_err(), "too short");
+    assert!(Phone::new(&"9".repeat(21)).is_err(), "too long");
 }
 
 #[test]
@@ -338,7 +341,7 @@ fn a_number_belongs_to_one_account() {
         Err(StoreError::PhoneTaken)
     ));
 
-    // Освободившийся номер можно занять снова.
+    // A freed number can be taken again.
     store.set_phone(&uid("alice"), None).unwrap();
     store
         .set_phone(&uid("root"), Some(&phone("79001234567")))
@@ -361,7 +364,7 @@ fn contacts_are_a_set_of_numbers() {
         !store
             .add_contact(&uid("alice"), &phone("+7 900 111 22 33"))
             .unwrap(),
-        "тот же номер в другой записи — не новый контакт"
+        "the same number in another form is not a new contact"
     );
     assert_eq!(
         store.contacts(&uid("alice")).unwrap(),
@@ -386,7 +389,7 @@ fn contacts_are_a_set_of_numbers() {
     ));
 }
 
-/// Главное правило: видимость взаимная. Односторонний контакт не даёт ничего.
+/// The main rule: visibility is mutual. A one-way contact grants nothing.
 #[test]
 fn the_directory_holds_only_mutual_contacts() {
     let store = acquainted();
@@ -399,18 +402,18 @@ fn the_directory_holds_only_mutual_contacts() {
     assert!(store.sees(&alice, &bob).unwrap());
     assert!(store.sees(&bob, &alice).unwrap());
 
-    // root добавил обоих, но его номера нет ни у кого — и его не видит никто.
+    // root added both, but nobody has his number — so nobody sees him.
     store.set_phone(&root, Some(&phone("7900333"))).unwrap();
     store.add_contact(&root, &phone("7900111")).unwrap();
     store.add_contact(&root, &phone("7900222")).unwrap();
     assert!(
         store.mutual(&root).unwrap().is_empty(),
-        "связь односторонняя"
+        "the link is one-way"
     );
     assert!(!store.sees(&root, &alice).unwrap());
     assert!(!store.sees(&alice, &root).unwrap());
 
-    // Как только alice отвечает взаимностью, оба видят друг друга.
+    // As soon as alice reciprocates, the two see each other.
     store.add_contact(&alice, &phone("7900333")).unwrap();
     assert!(store.sees(&root, &alice).unwrap());
     assert!(store.sees(&alice, &root).unwrap());
@@ -442,7 +445,7 @@ fn deleting_a_user_takes_the_contact_list_with_it() {
     store.remove(&uid("alice")).unwrap();
 
     assert!(store.contacts(&uid("alice")).unwrap().is_empty());
-    // Номер удалённого остаётся в чужой книжке: это просто номер.
+    // A deleted user's number stays in the other book: it is just a number.
     assert_eq!(store.contacts(&uid("bob")).unwrap(), vec![phone("7900111")]);
 }
 
@@ -460,7 +463,7 @@ fn a_contact_list_has_a_ceiling() {
     ));
 }
 
-// --------------------------------------------------------------- push-токены
+// --------------------------------------------------------------- push tokens
 
 #[test]
 fn a_push_token_is_bound_to_the_account() {
@@ -487,14 +490,14 @@ fn registering_a_token_again_moves_it_instead_of_cloning_it() {
     store
         .set_push_token(&uid("alice"), "device-a", Platform::Android)
         .unwrap();
-    // Тот же телефон, вошли под другой учёткой.
+    // The same phone, signed in under another account.
     store
         .set_push_token(&uid("root"), "device-a", Platform::Android)
         .unwrap();
 
     assert!(
         store.push_tokens(&uid("alice")).unwrap().is_empty(),
-        "будильник не должен уходить прежнему владельцу телефона"
+        "the wake-up must not go to the phone's previous owner"
     );
     assert_eq!(store.push_tokens(&uid("root")).unwrap(), vec!["device-a"]);
 }
@@ -508,13 +511,13 @@ fn only_the_owner_can_take_a_token_off() {
 
     assert!(
         !store.delete_push_token(&uid("root"), "device-a").unwrap(),
-        "чужой токен по одному его знанию не снимается"
+        "somebody else's token is not removed by knowing it alone"
     );
     assert!(store.has_push_tokens(&uid("alice")).unwrap());
 
     assert!(store.delete_push_token(&uid("alice"), "device-a").unwrap());
     assert!(!store.has_push_tokens(&uid("alice")).unwrap());
-    // Повторное снятие — не ошибка: ручка идемпотентна.
+    // Removing it twice is not an error: the endpoint is idempotent.
     assert!(!store.delete_push_token(&uid("alice"), "device-a").unwrap());
 }
 
@@ -541,7 +544,7 @@ fn the_oldest_devices_fall_off_the_list() {
 
     let tokens = store.push_tokens(&uid("alice")).unwrap();
     assert_eq!(tokens.len(), MAX_PUSH_TOKENS);
-    // Вытесняются самые давние: первые три регистрации.
+    // The oldest are evicted: the first three registrations.
     assert!(!tokens.contains(&"device-00".to_string()));
     assert!(tokens.contains(&"device-12".to_string()));
 }
@@ -567,7 +570,7 @@ fn a_token_of_a_missing_user_is_refused() {
     ));
 }
 
-// ---------------------------------------------------------------- приглашения
+// -------------------------------------------------------------------- invites
 
 #[test]
 fn invite_is_stored_only_as_a_hash() {
@@ -578,18 +581,18 @@ fn invite_is_stored_only_as_a_hash() {
         store.create_invite(&uid("root"), Role::User, 3600).unwrap()
     };
 
-    // Ищем токен во всех файлах базы, включая журнал WAL.
+    // We look for the token in every database file, the WAL journal included.
     for suffix in ["", "-wal"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         if let Ok(raw) = std::fs::read(PathBuf::from(name)) {
             assert!(
                 !String::from_utf8_lossy(&raw).contains(&token),
-                "сам токен на диск попадать не должен ({suffix})"
+                "the token itself must never reach the disk ({suffix})"
             );
         }
     }
-    // 32 байта в base64url без выравнивания — как и остальные наши секреты.
+    // 32 bytes of base64url without padding — like the rest of our secrets.
     assert_eq!(token.len(), 43);
 
     cleanup(&path);
@@ -605,7 +608,7 @@ fn redeeming_creates_the_user_and_burns_the_invite() {
         .unwrap();
     assert_eq!(created_with, fresh(Role::User));
 
-    let created = store.get(&uid("ivanov")).unwrap().expect("заведён");
+    let created = store.get(&uid("ivanov")).unwrap().expect("created");
     assert!(verify_password(&created.password_hash, "new-password-1"));
     assert_eq!(created.role, Role::User);
     assert!(!created.disabled);
@@ -615,7 +618,7 @@ fn redeeming_creates_the_user_and_burns_the_invite() {
     assert_eq!(invite.used_by.as_deref(), Some("ivanov"));
     assert_eq!(invite.created_by, "root");
 
-    // Второй раз — только отказ, и второго пользователя не появляется.
+    // The second time is a refusal, and no second user appears.
     assert!(matches!(
         store.redeem_invite(&token, uid("petrov"), "new-password-1"),
         Err(StoreError::InviteUsed)
@@ -626,7 +629,7 @@ fn redeeming_creates_the_user_and_burns_the_invite() {
 #[test]
 fn invite_role_is_inherited_by_the_new_user() {
     let store = seeded();
-    // Место для инвайта с ролью admin: единственный админ уступает роль.
+    // Room for an admin invite: the only admin gives the role up.
     store.set_role(&uid("root"), Role::User).unwrap();
     let token = store
         .create_invite(&uid("root"), Role::Admin, 3600)
@@ -645,7 +648,7 @@ fn invite_role_is_inherited_by_the_new_user() {
 fn expired_and_revoked_invites_are_refused() {
     let store = seeded();
 
-    // TTL 0 — приглашение истекло в момент выпуска.
+    // TTL 0 — the invite expired the moment it was issued.
     let expired = store.create_invite(&uid("root"), Role::User, 0).unwrap();
     assert!(matches!(
         store.redeem_invite(&expired, uid("ivanov"), "new-password-1"),
@@ -662,7 +665,7 @@ fn expired_and_revoked_invites_are_refused() {
 
     assert!(
         store.get(&uid("ivanov")).unwrap().is_none(),
-        "никто не заведён"
+        "nobody was created"
     );
 }
 
@@ -670,7 +673,7 @@ fn expired_and_revoked_invites_are_refused() {
 fn unknown_invite_is_refused_without_touching_the_store() {
     let store = seeded();
     assert!(matches!(
-        store.redeem_invite("не выпускалось", uid("ivanov"), "new-password-1"),
+        store.redeem_invite("never issued", uid("ivanov"), "new-password-1"),
         Err(StoreError::NoSuchInvite { .. })
     ));
     assert_eq!(store.count().unwrap(), 2);
@@ -685,7 +688,7 @@ fn a_taken_login_leaves_the_invite_usable() {
         store.redeem_invite(&token, uid("alice"), "new-password-1"),
         Err(StoreError::AlreadyExists { .. })
     ));
-    // Занятый логин — ошибка пользователя, а не повод сжечь приглашение.
+    // A taken login is a user error, not a reason to burn the invite.
     assert_eq!(
         store.check_invite(&token).unwrap().state(now_unix()),
         InviteState::Active
@@ -720,7 +723,7 @@ fn revoking_by_an_ambiguous_prefix_is_refused() {
         Err(StoreError::AmbiguousInvite { .. })
     ));
     assert!(matches!(
-        store.revoke_invite("нет такого"),
+        store.revoke_invite("no such thing"),
         Err(StoreError::NoSuchInvite { .. })
     ));
 }
@@ -733,7 +736,7 @@ fn checking_an_invite_does_not_burn_it() {
     assert_eq!(store.check_invite(&token).unwrap().role, Role::User);
     assert!(
         store.check_invite(&token).is_ok(),
-        "проверка ничего не гасит"
+        "checking redeems nothing"
     );
 
     store
@@ -767,14 +770,17 @@ fn stale_invites_are_swept_when_new_ones_are_issued() {
         .into_iter()
         .map(|(id, _)| id)
         .collect();
-    assert!(!ids.contains(&"dead".to_owned()), "старьё должно убираться");
+    assert!(
+        !ids.contains(&"dead".to_owned()),
+        "stale entries have to be cleaned up"
+    );
     assert_eq!(ids.len(), 1);
 }
 
-// ------------------------------------------------------ общая база и перенос
+// -------------------------------------------------- a shared database, migration
 
-/// База версии 1 — та, в которой номеров ещё не было. Открыть её должно быть
-/// можно, ничего не потеряв: пользователи остаются, номер просто не задан.
+/// A version 1 database — the one without phone numbers. Opening it must be
+/// possible with nothing lost: the users stay, the number is simply unset.
 #[test]
 fn an_older_database_is_migrated_in_place() {
     let path = temp_path("v1");
@@ -800,11 +806,11 @@ fn an_older_database_is_migrated_in_place() {
     let record = store
         .get(&uid("alice"))
         .unwrap()
-        .expect("пользователь на месте");
+        .expect("the user is in place");
     assert_eq!(record.phone, None);
     assert_eq!(record.password_hash, "$argon2id$fake");
 
-    // И новая часть схемы работает.
+    // And the new part of the schema works.
     store
         .set_phone(&uid("alice"), Some(&phone("79001112233")))
         .unwrap();
@@ -813,7 +819,7 @@ fn an_older_database_is_migrated_in_place() {
         .unwrap();
     assert_eq!(store.contacts(&uid("alice")).unwrap().len(), 1);
 
-    // Повторное открытие уже мигрированной базы ничего не ломает.
+    // Reopening an already migrated database breaks nothing.
     drop(store);
     let again = Store::open(&path).unwrap();
     assert_eq!(
@@ -823,9 +829,9 @@ fn an_older_database_is_migrated_in_place() {
     cleanup(&path);
 }
 
-/// Старую базу с двумя админами новая версия не мигрирует молча: индекс на
-/// одного админа такую базу не примет, а тихо разжаловать кого-то из них — не
-/// наше дело решать.
+/// The new version does not silently migrate an old database with two admins: the
+/// single-admin index would reject it, and quietly demoting one of them is not
+/// ours to decide.
 #[test]
 fn a_database_with_two_admins_refuses_to_migrate() {
     let path = temp_path("two-admins");
@@ -861,12 +867,12 @@ fn a_database_with_two_admins_refuses_to_migrate() {
 #[test]
 fn two_handles_see_each_others_writes() {
     let path = temp_path("shared");
-    // Так выглядит пара «сервер и justcallctl»: два процесса, одна база.
+    // This is what "the server and justcallctl" looks like: two processes, one database.
     let server = Store::open(&path).unwrap();
     let ctl = Store::open(&path).unwrap();
 
     ctl.add(uid("alice"), PASSWORD, Role::User).unwrap();
-    // Никаких перечитываний и кешей: сервер видит правку сразу.
+    // No re-reads and no caches: the server sees the edit at once.
     assert_eq!(
         server.verify(&uid("alice"), PASSWORD),
         Verdict::Ok(fresh(Role::User))
@@ -875,7 +881,7 @@ fn two_handles_see_each_others_writes() {
     ctl.add(uid("root"), PASSWORD, Role::Admin).unwrap();
     let token = ctl.create_invite(&uid("root"), Role::User, 3600).unwrap();
 
-    // Регистрация через «сервер» видна «утилите».
+    // A registration through the "server" is visible to the "tool".
     server
         .redeem_invite(&token, uid("ivanov"), "new-password-1")
         .unwrap();
@@ -914,12 +920,15 @@ fn a_legacy_json_store_is_imported_once() {
     assert_eq!(store.count().unwrap(), 2);
 
     let alice = store.get(&uid("alice")).unwrap().unwrap();
-    assert!(alice.disabled, "флаги переносятся");
-    assert_eq!(alice.password_version, 3, "версия пароля переносится");
+    assert!(alice.disabled, "flags are carried over");
+    assert_eq!(
+        alice.password_version, 3,
+        "the password version is carried over"
+    );
     assert_eq!(alice.created_at, 1_700_000_000);
     assert!(
         verify_password(&alice.password_hash, PASSWORD),
-        "хеш переносится как есть — пароли не сбрасываются"
+        "the hash is carried over as is — passwords are not reset"
     );
     assert_eq!(store.get(&uid("root")).unwrap().unwrap().role, Role::Admin);
 
@@ -928,11 +937,11 @@ fn a_legacy_json_store_is_imported_once() {
     assert_eq!(invites[0].0, "abc123");
     assert_eq!(invites[0].1.role, Role::Admin);
 
-    // Файл переименован, чтобы не осталось второго источника правды.
+    // The file is renamed so no second source of truth is left.
     assert!(!json.exists());
     assert!(json.with_extension("json.imported").exists());
 
-    // Повторное открытие ничего не переносит заново.
+    // Reopening migrates nothing a second time.
     drop(store);
     let again = Store::open(&path).unwrap();
     assert_eq!(again.count().unwrap(), 2);

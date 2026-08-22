@@ -1,281 +1,264 @@
-# justcall — сигналинг-сервер
+# justcall — signalling server
 
-Реализация [app_spec.md](app_spec.md). Только сигналинг: медиа
-устанавливается штатным ICE и сервера не касается.
+An implementation of [app_spec.md](app_spec.md). Signalling only: media is
+established by ordinary ICE and never touches the server.
 
-API для клиентов описан в [server_api.md](server_api.md) — это тот документ,
-который отдают разработчику приложения.
+The client-facing API is described in [server_api.md](server_api.md) — that is
+the document handed to the app developer.
 
-## Запуск
+## Installation
 
-Боевая установка — отдельный документ: [DEPLOYMENT.md](DEPLOYMENT.md)
-(обратный прокси, systemd, coturn и то, что остаётся видно из сети).
+On a clean server it is a single command, with no need to clone the repository:
 
 ```sh
-cp .env.example .env            # укажите TURN_URLS и DEBUG_UI=true
-cargo run --bin justcallctl -- user add root --admin
-cargo run --bin justcallctl -- user add alice
-cargo run --bin justcallctl -- user add bob
-cargo run --bin justcallctl -- user phone alice +7 900 000-00-01
-cargo run --bin justcallctl -- user phone bob   +7 900 000-00-02
-cargo run
+curl -fsSL https://raw.githubusercontent.com/frum1/justcall-server/main/install.sh \
+  | sudo sh -s -- call.example.com
 ```
 
-Номера обязательны: абоненты видят друг друга только по ним (см. ниже).
-Добавить номер знакомого можно прямо в отладочном клиенте — или сразу
-в приложении, ручками `/me/phone` и `/me/contacts`.
+The script fetches `docker-compose.yml` and `Caddyfile`, writes an `.env` with
+the domain and fresh secrets, starts three containers — the server, Caddy (TLS
+and reverse proxy) and coturn (the TURN relay) — and asks for the login and
+phone number of the first administrator. There is nothing to build: the image
+comes ready from GHCR (`ghcr.io/frum1/justcall-server`), rebuilt on every push
+to `main`.
 
-Проверка: `curl localhost:8080/healthz` → `{"status":"ok"}`. Счётчиков там нет
-намеренно: ручка открыта всему свету, а «звонков: 1» на ней выдаёт факт
-разговора. Сколько сейчас звонков и кто онлайн, показывает `justcallctl status`.
+You need docker with the compose plugin, free ports 80 and 443, and an A record
+for the domain pointing at this machine: a Let's Encrypt certificate is issued
+against proven ownership of the domain.
 
-`GET /server-info` — имя сервера, его отображаемое название, контакт
-администратора (`null`, если не задан), минимальная версия клиента и
-`fcm_supported` (см. «Пуш-уведомления»). Только для вошедших: токен нужен тот
-же, что и везде в API. Значения берутся из `SERVER_NAME` (по умолчанию — хост
-из `PUBLIC_URL`), `DISPLAY_NAME`, `ADMIN_DISPLAY_NAME`, `ADMIN_CONTACT`,
-`MIN_CLIENT_VERSION` и наличия `FCM_*`.
+Check: `curl https://<domain>/healthz` → `{"status":"ok"}`.
 
-Готовить окружение руками почти не нужно: чего нет, то создаётся при первом
-запуске.
+It installs into `/opt/justcall` (change it with `--dir`) — three files live
+there: `docker-compose.yml`, `Caddyfile` and `.env`. Running the same command
+again is an upgrade: the images are pulled anew, `.env` and the database stay
+as they were.
 
-- `TURN_SECRET` и `JWT_SECRET` генерируются по 256 бит и **дописываются
-  в `.env`** — иначе каждый перезапуск менял бы ключ подписи и обесценивал все
-  выданные токены. В логи значения не попадают, только факт генерации. Одна
-  оговорка: сгенерированный `TURN_SECRET` нужно вручную перенести
-  в `static-auth-secret` вашего `turnserver.conf`, иначе coturn отвергнет
-  выданные креды — сервер об этом предупреждает при запуске.
-- `users.db` — база SQLite — создаётся пустой, с правами `0600`. Сервер
-  поднимается и без единой учётной записи (войти в него, разумеется, некому —
-  об этом он тоже предупреждает). Права на каталог всё же нужны: если базу не
-  открыть и не создать, запуск падает с внятной ошибкой, а не стартует «без
-  пользователей».
-- база прежней версии (без номеров и контактов) обновляется на месте при первом
-  запуске: колонка и таблица добавляются, пользователи, пароли и приглашения
-  остаются как есть. Номеров у них не появится — их вписывают руками
-  (`justcallctl user phone`) или сами владельцы через приложение, и до тех пор
-  справочник у всех пуст;
-- лежащий рядом `users.json` из прежних версий переносится в базу автоматически
-  при первом запуске: пользователи, роли, хеши паролей и приглашения — как есть,
-  пароли не сбрасываются. Файл после переноса получает имя `users.json.imported`
-  и больше не читается.
+**Configuration is one line.** Everything that differs between installs is
+`DOMAIN` in `.env`: the site name for Caddy, the invite links, the coturn realm
+and the TURN relay addresses for clients are all derived from it. The rest has
+sensible defaults and is listed in [.env.example](.env.example).
 
-Задать вручную остаётся только `TURN_URLS`.
-
-Отладочный клиент — на `/`, и он **выключен по умолчанию**: страница появляется
-только при `DEBUG_UI=true`. Тем же флагом включается приём токена в `?token=` —
-браузерный `WebSocket` не умеет ставить заголовки, а в бою ни то, ни другое не
-нужно: query-строка с токеном оседает в логах обратного прокси.
-
-Итак, `DEBUG_UI=true` в `.env` — и открывайте две вкладки: войдите в одной как `alice`,
-в другой как `bob`, впишите в каждой номер собеседника в «Мои контакты» — и
-звоните. Список абонентов подтягивается из `GET /users`, и пока номера не
-вписаны с обеих сторон, он пуст: это и есть правило видимости.
-Звонок начинается кнопкой рядом с именем. Микрофон браузер отдаёт только на `localhost`
-или по HTTPS. `iceTransportPolicy` не переопределяется (§15.6): ICE сам выберет
-пару, и в пределах одной машины звонок сойдётся напрямую, без coturn. Кнопка
-«Тест TURN» проверяет coturn отдельно — она единственная форсирует `relay`.
-Если ICE не найдёт ни одной пары, звонок дойдёт до `Connecting` и завершится по
-`CONNECT_TIMEOUT_SECS` (§9.7).
-
-## Пуш-уведомления (§14)
-
-Мобильный клиент не может держать WebSocket открытым круглосуточно, поэтому
-у приложения два режима, и **выбирает их оно само**, а не сервер:
-
-| Режим | Что делает клиент | Что делает сервер, когда абонент офлайн |
-|---|---|---|
-| FCM | шлёт токен в `POST /me/push-token` | будит телефон пушем и придерживает звонок |
-| постоянный WS | токен не регистрирует | отвечает звонящему `error{user_offline}` — как раньше |
-
-Развилка — ровно в наличии токена в базе. Ничего не зарегистрировали (или сняли
-токен через `DELETE /me/push-token`) — поведение сервера в точности прежнее,
-до-FCM. Поэтому старый клиент продолжает работать без единой правки.
-
-Умеет ли сервер вообще будить, приложение узнаёт из `fcm_supported`
-в `GET /server-info`: без переменных `FCM_*` в `.env` там будет `false`, и
-режим FCM предлагать бессмысленно.
-
-**Как выглядит звонок спящему абоненту.** `invite` не отвергается, а заводит
-звонок в новом статусе `waking`: серверу уходит пуш, звонящий слышит гудки
-(никакого дополнительного сообщения ему не приходит). Приложение просыпается
-по data-сообщению, поднимает `/ws` — и сразу после `ready` получает обычный
-`incoming` с придержанным SDP. С этого момента звонок ничем не отличается от
-любого другого, а бюджет `RING_TIMEOUT_SECS` начинает отсчитываться заново.
-Не проснулся за `WAKE_TIMEOUT_SECS` — звонящий получает `ended{unreachable}`
-(«абонент недоступен»), в отличие от `ended{timeout}` — «не взял трубку».
-
-**Настройка.** В `.env` кладётся сервисный аккаунт Firebase — `FCM_PROJECT_ID`,
-`FCM_CLIENT_EMAIL`, `FCM_PRIVATE_KEY` (см. комментарий в `.env.example`).
-Отдельного «токена FCM» не существует: HTTP v1 принимает только OAuth-токен
-Google, живущий час, и сервер выписывает его себе сам — подписывает ключом
-сервисного аккаунта JWT, меняет его на access-токен и держит в памяти до
-истечения срока. Ни ключ, ни access-токен в логи не попадают.
-
-Сообщение уходит **только с полем `data`**, без `notification`: входящий звонок
-рисует само приложение (полноэкранный вызов), а не системная шторка. `ttl`
-короткий — будильник, опоздавший на минуту, уже никого не зовёт.
-
-Токены живут в таблице `push_tokens`, по одному на устройство (до
-`MAX_PUSH_TOKENS` на учётку, лишние вытесняются по давности). Токен —
-первичный ключ: вход другой учётной записью на том же телефоне **переносит**
-его, а не заводит вторую строку, иначе будильники приходили бы обоим. Токен,
-на который FCM ответил `UNREGISTERED`, удаляется сам. Удаление учётки уносит
-её токены каскадом.
-
-**Важно про `.env`:** теперь там лежит закрытый ключ сервисного аккаунта.
-Права `0600` сервер проверяет при запуске и ругается, если файл читаем всем.
-
-## Администрирование: `justcallctl`
+Phone numbers are mandatory: subscribers see each other only by number, which is
+why the script asks for the administrator's number right away.
 
 ```sh
-justcallctl invite create --by root      # ссылка, по которой человек заведёт себе учётку
-justcallctl invite list [--json]         # состояние выпущенных ссылок
+cd /opt/justcall
+docker compose exec app justcallctl user add anna            # one more account
+docker compose exec app justcallctl invite create --by root  # or an invite link
+docker compose logs -f app                                   # logs
+```
+
+The details — how the containers are put together, the checklist before going
+live, a manual install without Docker (systemd, your own Caddy and coturn) —
+are in [DEPLOYMENT.md](DEPLOYMENT.md).
+
+## Push notifications (§14)
+
+A mobile client cannot keep a WebSocket open around the clock, so the app has
+two modes, and **the app itself picks between them**, not the server:
+
+| Mode | What the client does | What the server does when the subscriber is offline |
+|---|---|---|
+| FCM | sends a token to `POST /me/push-token` | wakes the phone by push and holds the call |
+| permanent WS | registers no token | answers the caller `error{user_offline}` — as before |
+
+The fork is exactly the presence of a token in the database. Register nothing
+(or remove the token with `DELETE /me/push-token`) and the server's behaviour is
+precisely the old, pre-FCM one. That is why an old client keeps working without
+a single change.
+
+Whether the server can wake anyone at all the app learns from `fcm_supported` in
+`GET /server-info`: without a service account file it is `false`, and offering
+the FCM mode makes no sense.
+
+**What a call to a sleeping subscriber looks like.** The `invite` is not
+refused; it creates a call in the new `waking` status: a push goes out and the
+caller hears ringing (no extra message reaches them). The app wakes up on the
+data message, brings `/ws` up — and right after `ready` receives an ordinary
+`incoming` with the held SDP. From that moment the call is no different from any
+other, and the `RING_TIMEOUT_SECS` budget starts over. If nothing wakes up
+within `WAKE_TIMEOUT_SECS`, the caller gets `ended{unreachable}` ("subscriber
+unreachable"), as opposed to `ended{timeout}` — "did not pick up".
+
+**Setup.** The Firebase service account is a `firebase.json` file next to the
+server (the path is overridden by `FCM_SERVICE_ACCOUNT_FILE`, see the comment in
+`.env.example`). With a docker install it is placed next to
+`docker-compose.yml`, uncommenting one line there — the mount of the file into
+the container. It is the very JSON the Firebase Console hands out under
+"Generate new private key" — carried over as is, with no field editing and no
+escaping of the newlines in the key. There is no separate "FCM token": HTTP v1
+accepts only a Google OAuth token that lives for an hour, and the server issues
+one for itself — it signs a JWT with the service account key, trades it for an
+access token and keeps it in memory until it expires. Neither the key nor the
+access token ever reaches the logs.
+
+The message goes out **with a `data` field only**, no `notification`: an
+incoming call is drawn by the app itself (a full-screen intent), not by the
+system tray. The `ttl` is short — a wake-up a minute late calls nobody.
+
+The tokens live in the `push_tokens` table, one per device (up to
+`MAX_PUSH_TOKENS` per account, the extras evicted by age). The token is the
+primary key: signing in with another account on the same phone **moves** it
+rather than creating a second row, otherwise wake-ups would arrive for both.
+A token FCM answered `UNREGISTERED` for is deleted by itself. Deleting an
+account takes its tokens with it, by cascade.
+
+**Important about `firebase.json`:** it holds the private key of the service
+account. The server checks for mode `0600` at start and complains if the file is
+world-readable — same as with `.env`.
+
+## Administration: `justcallctl`
+
+```sh
+justcallctl invite create --by root      # a link a person creates an account with
+justcallctl invite list [--json]         # the state of the issued links
 justcallctl invite revoke <id>
 
-justcallctl user add <логин> [--admin]   # завести напрямую; пароль спросит без эха
+justcallctl user add <login> [--admin]   # create directly; the password is asked silently
 justcallctl user list [--json]
-justcallctl user passwd <логин>
-justcallctl user phone <логин> [<номер>|--clear]  # показать, задать, снять
-justcallctl user role <логин> user|admin
-justcallctl user disable|enable <логин>  # блокировка отзывает и выданные JWT
-justcallctl user rm <логин>
+justcallctl user passwd <login>
+justcallctl user phone <login> [<number>|--clear]  # show, set, clear
+justcallctl user role <login> user|admin
+justcallctl user disable|enable <login>  # disabling also revokes the issued JWTs
+justcallctl user rm <login>
 
-justcallctl calls  --login root          # живые звонки: кто, кому, сколько идёт
-justcallctl online --login root          # кто подключён
-justcallctl status --login root          # то и другое одним экраном
+justcallctl calls  --login root          # live calls: who, whom, for how long
+justcallctl online --login root          # who is connected
+justcallctl status --login root          # both on one screen
 ```
 
-Разделение намеренное: `user …` и `invite …` правят базу **напрямую** и сервер
-для этого не нужен — так заводится первый администратор на пустой системе. `calls`,
-`online` и `status` спрашивают работающий сервер по HTTP: живые звонки есть только
-в его памяти.
+The split is deliberate: `user …` and `invite …` edit the database **directly**
+and need no server — that is how the first administrator is created on an empty
+system. `calls`, `online` and `status` ask a running server over HTTP: live calls
+exist only in its memory.
 
-Приглашение может выпустить и обычный пользователь, не только `justcallctl`: любой
-вошедший — запросом `POST /me/invites`. Роль такого приглашения всегда `user`
-(наделать себе администраторов так нельзя), срок жизни фиксирован — 48 часов, а
-частота ограничена. Так участники домашней звонилки зовут знакомых сами, не
-дёргая администратора по каждому поводу; `justcallctl invite create` остаётся
-для роли `admin` и настраиваемого срока.
+An invite can also be issued by an ordinary user, not only by `justcallctl`:
+anyone signed in, with a `POST /me/invites` request. The role of such an invite
+is always `user` (minting administrators this way is impossible), the lifetime
+is fixed at 48 hours and the rate is limited. That is how the members of a home
+calling app invite their friends themselves without pestering the administrator
+over every little thing; `justcallctl invite create` remains for the `admin`
+role and a configurable lifetime.
 
-**Админ ровно один, и он главный.** Пока он есть, `user add --admin`,
-`user role … admin` и `invite create --role admin` отказывают текстом «an admin
-already exists», а `/invites/redeem` по такому приглашению — кодом
-`admin_exists`, даже если ссылку выпустили заранее, пока админа ещё не было.
-Понизить действующего админа (`user role root user`) по-прежнему можно —
-это освобождает место для другого. Гарантия — на уровне схемы (partial unique
-index по `role = 'admin'`), а не только в коде, так что её не обойти гонкой
-между `justcallctl` и сервером. Базу с двумя админами, оставшуюся от прежних
-версий, при обновлении не трогают: запуск откажет и назовёт число админов —
-лишних понижают вручную (`user role <логин> user`) до перезапуска.
+**There is exactly one admin, and they are in charge.** While one exists,
+`user add --admin`, `user role … admin` and `invite create --role admin` refuse
+with the text "an admin already exists", and `/invites/redeem` for such an
+invite refuses with the code `admin_exists`, even when the link was issued in
+advance, while there was no admin yet. Demoting the acting admin
+(`user role root user`) is still possible — it frees the seat for somebody else.
+The guarantee lives in the schema (a partial unique index over `role = 'admin'`),
+not in code alone, so it cannot be worked around by a race between `justcallctl`
+and the server. A database with two admins left over from earlier versions is not
+touched on upgrade: the start refuses and names the number of admins — the extra
+ones are demoted by hand (`user role <login> user`) before restarting.
 
-База общая, поэтому заведённый из CLI пользователь входит сразу, без рестарта
-сервера, а зарегистрировавшийся по приглашению тут же виден в `user list`.
-Одновременный доступ двух процессов разруливает сама SQLite (WAL плюс
-пятисекундное ожидание блокировки), поэтому ни файлов-замков, ни перечитывания
-по mtime в коде нет.
+The database is shared, so a user created from the CLI can sign in immediately
+without restarting the server, and somebody who registered through an invite
+shows up in `user list` right away. Concurrent access from two processes is
+sorted out by SQLite itself (WAL plus a five-second lock wait), which is why
+there are no lock files and no re-reading by mtime anywhere in the code.
 
-Приглашение — это ссылка вида `https://call.example.com/i#<токен>`, одноразовая
-и с истечением (по умолчанию 48 часов). Токен спрятан в якоре: браузер не
-отправляет фрагмент на сервер, поэтому ссылка не оседает в логах прокси. На
-диске хранится только SHA-256 от неё, так что показать ссылку повторно нельзя —
-потерянную отзывают и выпускают заново. Адрес для ссылки берётся из
-`PUBLIC_URL`.
+An invite is a link of the form `https://call.example.com/i#<token>`, one-shot
+and expiring (48 hours by default). The token is hidden in the fragment: a
+browser never sends it to the server, so the link does not settle in proxy logs.
+Only its SHA-256 is stored on disk, so the link cannot be shown twice — a lost
+one is revoked and reissued. The address for the link comes from `DOMAIN`.
 
-Адрес и учётка для удалённых команд берутся из окружения:
-`JUSTCALL_URL`, `JUSTCALL_ADMIN`, `JUSTCALL_PASSWORD` или `JUSTCALL_TOKEN`.
-`.env` подхватывается, так что `USERS_FILE` указывать обычно не нужно.
+The address and the account for remote commands come from the environment:
+`JUSTCALL_URL`, `JUSTCALL_ADMIN`, `JUSTCALL_PASSWORD` or `JUSTCALL_TOKEN`.
+`.env` is picked up, so neither `USERS_DB` nor `DOMAIN` (the invite link is built
+from it) usually needs to be given.
 
-## Тесты
+## Tests
 
 ```sh
 cargo test
 ```
 
-- `src/<модуль>/tests.rs` — 122 юнит-теста, по файлу на модуль. Основной —
-  `src/registry/tests.rs`: машина состояний §7.4 целиком, без сети и без
-  рантайма, поскольку `Inner` полностью синхронный, а эффекты (таймеры, пуши)
-  возвращаются значением и проверяются напрямую; ответ справочника ему
-  передаётся значением, поэтому правило видимости не тянет за собой базу.
-  Плюс `store` (хеши, приглашения, номера и взаимные контакты, миграция схемы,
-  общая база, перенос из JSON — на базе в памяти), `auth` (подпись, срок,
-  отзыв доступа) и `push` (сборка и подпись утверждения для OAuth — без сети:
-  живой отправки в FCM в тестах нет).
-- `tests/e2e.rs` — 57 сценариев поверх настоящего процесса сервера и настоящих
-  WebSocket-соединений, с укороченными таймаутами: приёмка §16, вход по паролю,
-  лимит попыток, регистрация по приглашению, справочник `/users`, номера и
-  записные книжки, регистрация и снятие push-токена, права на `/admin/*`,
-  запуск на голом каталоге. Плюс сетевая поверхность: отладочная страница и
-  `?token=` под флагом, молчаливый `/healthz`, лимит перебора номеров,
-  заголовки ответов.
-- `tests/cli.rs` — 15 сценариев `justcallctl` поверх настоящего бинарника.
+- `src/<module>/tests.rs` — 122 unit tests, one file per module. The main one is
+  `src/registry/tests.rs`: the whole §7.4 state machine, with no network and no
+  runtime, since `Inner` is fully synchronous and the effects (timers, pushes)
+  are returned by value and checked directly; the directory's answer is passed
+  to it by value, so the visibility rule drags no database along. Plus `store`
+  (hashes, invites, numbers and mutual contacts, schema migration, a shared
+  database, the migration from JSON — on an in-memory database), `auth`
+  (signature, expiry, revoking access) and `push` (assembling and signing the
+  OAuth assertion — with no network: the tests never send anything to FCM).
+- `tests/e2e.rs` — 58 scenarios over a real server process and real WebSocket
+  connections, with shortened timeouts: the §16 acceptance list, signing in with
+  a password, the attempt limit, registration by invite, the `/users` directory,
+  numbers and address books, registering and removing a push token, the rights
+  on `/admin/*`, starting on a bare directory. Plus the network surface: the
+  debug page and `?token=` behind the flag, the silent `/healthz`, the number
+  enumeration limit, the response headers.
+- `tests/cli.rs` — 15 `justcallctl` scenarios over the real binary.
 
-## Что не покрыто тестами
+## What the tests do not cover
 
-- медиа-часть §16 (два браузера, звук в обе стороны, разные сети) —
-  проверяется только руками;
-- живая отправка в FCM: ни OAuth-обмен, ни `messages:send` в тестах не
-  выполняются — для них нужен настоящий сервисный аккаунт и настоящее
-  устройство. Проверяется руками по сценарию из раздела «Пуш-уведомления».
-  Всё, что до сети (какой звонок заводится, какие эффекты возвращаются,
-  что происходит по таймауту), покрыто `src/registry/tests.rs`;
-- `WS_PONG_TIMEOUT_SECS`: клиент на tungstenite отвечает на ping автоматически,
-  для проверки нужен намеренно «немой» клиент;
-- истечение JWT по времени (проверяется только синтетически собранным токеном
-  с прошедшим `exp`, а не ожиданием `JWT_TTL_SECS`).
+- the media part of §16 (two browsers, sound both ways, different networks) —
+  checked by hand only;
+- live sending to FCM: neither the OAuth exchange nor `messages:send` runs in
+  the tests — both need a real service account and a real device. Checked by
+  hand, following the scenario in the "Push notifications" section. Everything
+  short of the network (which call is created, which effects are returned, what
+  happens on timeout) is covered by `src/registry/tests.rs`;
+- `WS_PONG_TIMEOUT_SECS`: a tungstenite client answers pings automatically, and
+  checking it needs a deliberately "mute" client;
+- JWT expiry over time (checked only with a synthetically assembled token with a
+  past `exp`, not by waiting out `JWT_TTL_SECS`).
 
-## Отклонения от спецификации
+## Deviations from the specification
 
-- аутентификация из §4 (`tokens.json`) заменена на логин с паролем и JWT:
-  argon2id-хеши в базе SQLite, роли `user`/`admin`, `/auth/login`,
-  `/auth/refresh`, регистрация по приглашению и админское API только на чтение.
-  Требование §4 соблюдено: превращение запроса в `UserId` осталось в одном
-  модуле;
-- `/healthz` из §5.1 отдаёт только `{"status":"ok"}`. Счётчики пользователей и
-  звонков с открытой ручки убраны: по «звонков: 1» видно, что прямо сейчас
-  кто-то разговаривает, — то самое знание, ради сокрытия которого из
-  справочника убрана занятость. Пункт §16 «`/healthz` показывает 0 звонков
-  после всех сценариев» проверяется через `/admin/calls`;
-- отладочная страница `/` и приём токена в `?token=` включаются флагом
-  `DEBUG_UI` и по умолчанию выключены. Страница — полноценная консоль
-  сигналинга, а токен в query-строке оседает в логах обратного прокси;
-  `/i` под флаг не попадает: по ней заводят учётные записи;
-- `ended` при завершении уходит **обеим** сторонам, включая инициатора `hangup`
-  (в §9.1 нарисована только доставка второй стороне). Так завершение остаётся
-  идемпотентным, а клиенту не нужно гадать, дошло ли оно;
-- Превышение длины `sdp`/`candidate` отдаёт `rate_limited`, а не `bad_request` —
-  по букве §13 («превышение → `error{code:"rate_limited"}`» относится ко всей
-  таблице лимитов, включая длины);
-- `invite` от пользователя, который сам уже в звонке, отдаёт `busy` — из набора
-  кодов, перечисленных в §7.4 для `invite`;
-- `reject` может уточнить причину: `busy` от клиента пробрасывается как
-  `ended{busy}`, всё остальное — `ended{declined}`;
-- Вместо `tokio-stream` из §12.3 используется `futures-util` (нужен `split()`
-  для WebSocket), плюс `async-trait` для `PushSender` из §14;
-- **§9.2 и §14: звонок офлайн-абоненту больше не всегда отказ.** По
-  спецификации `invite` офлайн-вызываемому сразу отдаёт `user_offline`, а пуш
-  уходит вдогонку — то есть будильник ни на что не влияет и разбуженному
-  абоненту звонить некуда. Теперь, если у абонента есть push-токен, звонок
-  заводится в новом статусе `waking` и ждёт его подключения
-  (`WAKE_TIMEOUT_SECS`), а не дождавшись — завершается новой причиной
-  `ended{unreachable}`. Для абонента **без** токенов всё осталось буквально
-  по §9.2: `user_offline` сразу, звонок не создаётся, пуш никуда не уходит.
-  Отсюда и два новых значения в словарях §6.3 — `waking` в `CallStatus` и
-  `unreachable` в `Reason`;
-- **видимость абонентов и занятость.** В спецификации справочника нет вовсе,
-  а `/users` из версии 0.2 показывал всех заведённых пользователей, да ещё
-  и их занятость. Теперь правило другое, и оно жёстче:
+- the authentication of §4 (`tokens.json`) is replaced with a login/password
+  pair and JWTs: argon2id hashes in an SQLite database, the `user`/`admin`
+  roles, `/auth/login`, `/auth/refresh`, registration by invite and a read-only
+  admin API. The requirement of §4 is honoured: turning a request into a
+  `UserId` still happens in one module;
+- `/healthz` from §5.1 serves only `{"status":"ok"}`. The user and call counters
+  are gone from the open endpoint: "calls: 1" reveals that somebody is talking
+  right now — the very knowledge that busy state was removed from the directory
+  to hide. The §16 item "`/healthz` shows 0 calls after all the scenarios" is
+  checked through `/admin/calls`;
+- the debug page at `/` and accepting the token in `?token=` are switched on by
+  the `DEBUG_UI` flag and are off by default. The page is a full signalling
+  console, and a token in the query string settles in the reverse proxy's logs;
+  `/i` is not behind the flag: accounts are created through it;
+- `ended` goes to **both** sides on termination, the initiator of `hangup`
+  included (§9.1 only draws the delivery to the other side). That keeps ending
+  idempotent and leaves the client nothing to guess;
+- exceeding the length of `sdp`/`candidate` returns `rate_limited`, not
+  `bad_request` — by the letter of §13 ("exceeded → `error{code:"rate_limited"}`"
+  applies to the whole table of limits, lengths included);
+- an `invite` from a user who is already in a call returns `busy` — from the set
+  of codes §7.4 lists for `invite`;
+- `reject` may refine the reason: a `busy` from the client is passed on as
+  `ended{busy}`, everything else as `ended{declined}`;
+- instead of `tokio-stream` from §12.3 we use `futures-util` (we need `split()`
+  for the WebSocket), plus `async-trait` for the `PushSender` of §14;
+- **§9.2 and §14: a call to an offline subscriber is no longer always a
+  refusal.** By the specification an `invite` to an offline callee returns
+  `user_offline` at once and the push follows after — meaning the wake-up
+  changes nothing and a woken subscriber has nowhere to call. Now, if the
+  subscriber has a push token, the call is created in the new `waking` status
+  and waits for them to connect (`WAKE_TIMEOUT_SECS`); if they do not, it ends
+  with the new reason `ended{unreachable}`. For a subscriber **without** tokens
+  everything stayed literally as in §9.2: `user_offline` at once, no call is
+  created, no push goes anywhere. Hence the two new values in the dictionaries of
+  §6.3 — `waking` in `CallStatus` and `unreachable` in `Reason`;
+- **subscriber visibility and busy state.** The specification has no directory at
+  all, and the `/users` of version 0.2 showed every created user, busy state
+  included. The rule is different now, and stricter:
 
-  - у учётной записи есть **свой номер** и **записная книжка** чужих номеров.
-    Ни то, ни другое не проверяется: номер вписывают на доверии;
-  - абонент виден, только если **обе** стороны добавили номера друг друга.
-    Человек без своего номера не виден никому и не видит никого;
-  - звонить можно только тем, кто есть в справочнике. `invite` кому-то ещё
-    отвечает `user_offline` — тем же, чем и звонок несуществующему логину, и
-    раньше всех проверок, зависящих от вызываемого: ни `busy`, ни пуш до него
-    не доходят, так что перебирать логины бесполезно;
-  - **занятость из справочника убрана совсем.** По двум одновременно занятым
-    строкам было видно, что эти двое разговаривают друг с другом. Теперь занят
-    абонент или нет, узнаёт только позвонивший — по `error{busy}`, который
-    клиент показывает как «Линия занята». Присутствие (`online`) осталось:
-    оно ничего не выдаёт о том, кто с кем говорит.
+  - an account has **a number of its own** and **an address book** of other
+    people's numbers. Neither is verified: a number is written down on trust;
+  - a subscriber is visible only if **both** sides added each other's numbers.
+    A person without a number of their own sees nobody and is seen by nobody;
+  - you can only call people who are in the directory. An `invite` to anyone
+    else answers `user_offline` — the same as a call to a non-existent login,
+    and before every check that depends on the callee: neither `busy` nor a push
+    reaches them, so enumerating logins is pointless;
+  - **busy state is gone from the directory entirely.** Two rows busy at the
+    same time revealed that those two were talking to each other. Whether a
+    subscriber is busy is now learned only by whoever called them — from the
+    `error{busy}` the client shows as "The line is busy". Presence (`online`)
+    stayed: it gives nothing away about who is talking to whom.

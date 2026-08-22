@@ -1,7 +1,7 @@
-//! §5.2, §12.2: жизненный цикл WebSocket-соединения.
+//! §5.2, §12.2: the life cycle of a WebSocket connection.
 //!
-//! Здесь только транспорт: разобрать кадр, отдать в реестр, писать в сокет.
-//! Никаких переходов состояний — они в `registry.rs`.
+//! Transport only: parse a frame, hand it to the registry, write to the socket.
+//! No state transitions — those live in `registry.rs`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -21,18 +21,18 @@ use crate::auth::{UserId, authenticate};
 use crate::errors::AuthError;
 use crate::proto::{ClientMsg, ConnId, ErrorCode, ServerMsg};
 
-/// §4: браузерный WebSocket API не умеет ставить заголовки, поэтому для
-/// отладки токен принимается и в query — но только при `DEBUG_UI`.
+/// §4: the browser WebSocket API cannot set headers, so for debugging the
+/// token is accepted in the query as well — but only under `DEBUG_UI`.
 ///
-/// В боевом режиме это выключено: query-строка целиком оседает в access-логах
-/// обратного прокси и в истории браузера, а токен там — готовая сессия.
-/// Боевому клиенту query не нужен, он ставит `Authorization: Bearer`.
+/// In production this is off: the whole query string settles in the access logs
+/// of the reverse proxy and in browser history, and a token there is a session.
+/// A production client does not need the query, it sets `Authorization: Bearer`.
 #[derive(Debug, Deserialize)]
 pub struct WsQuery {
     token: Option<String>,
 }
 
-/// Код закрытия, который write-задача поставит в Close-кадр.
+/// The close code the write task will put into the Close frame.
 type PendingClose = Arc<Mutex<Option<(u16, &'static str)>>>;
 
 pub async fn ws_handler(
@@ -49,8 +49,8 @@ pub async fn ws_handler(
         .await?
         .user;
 
-    // Библиотечный лимит — грубый предохранитель; точный лимит §13 с кодом
-    // 1009 мы применяем сами, увидев кадр.
+    // The library limit is a coarse fuse; the exact §13 limit with code 1009 we
+    // apply ourselves, once we see the frame.
     let hard_limit = app.cfg.max_msg_bytes.saturating_add(4096);
     Ok(ws
         .max_message_size(hard_limit)
@@ -68,7 +68,7 @@ async fn connection(socket: WebSocket, app: AppState, user: UserId) {
 
     tracing::info!(%user, %conn_id, "connection opened");
 
-    // Регистрация отправляет `ready` — первое сообщение после апгрейда.
+    // Registration sends `ready` — the first message after the upgrade.
     app.registry.connect(&user, conn_id, tx.clone()).await;
 
     let writer = tokio::spawn(write_task(
@@ -79,8 +79,8 @@ async fn connection(socket: WebSocket, app: AppState, user: UserId) {
         Arc::clone(&pending_close),
     ));
 
-    // `tx` уезжает в read-задачу по значению и дропается вместе с ней —
-    // иначе канал никогда не закроется и write-задача не завершится.
+    // `tx` moves into the read task by value and is dropped along with it —
+    // otherwise the channel never closes and the write task never finishes.
     read_task(
         stream,
         app.clone(),
@@ -92,8 +92,8 @@ async fn connection(socket: WebSocket, app: AppState, user: UserId) {
     )
     .await;
 
-    // Освобождает последний sender (тот, что лежит в реестре) → write-задача
-    // допишет очередь и закроет сокет.
+    // Releases the last sender (the one held by the registry) → the write task
+    // drains the queue and closes the socket.
     app.registry.disconnect(&user, conn_id).await;
     let _ = writer.await;
 
@@ -127,7 +127,7 @@ async fn read_task(
                     set_close(&pending_close, 1009, "message too big");
                     break;
                 }
-                // Содержимое не логируется: в SDP лежат IP-адреса (§13).
+                // The payload is not logged: SDP carries IP addresses (§13).
                 match serde_json::from_str::<ClientMsg>(text.as_str()) {
                     Ok(msg) => {
                         tracing::debug!(%user, %conn_id, kind = msg.kind(),
@@ -135,7 +135,7 @@ async fn read_task(
                         app.registry.handle(&user, conn_id, msg).await;
                     }
                     Err(err) => {
-                        // §5.2: соединение остаётся живым.
+                        // §5.2: the connection stays alive.
                         tracing::debug!(%user, %conn_id, %err, "malformed message");
                         let _ = tx.send(ServerMsg::error(
                             None,
@@ -153,8 +153,8 @@ async fn read_task(
                 tracing::debug!(%user, %conn_id, "binary frame ignored");
             }
             Message::Close(_) => break,
-            // Pong'и на наши ping'и и ping'и от клиента (на них отвечает
-            // сам транспорт) нужны только чтобы обновить last_seen.
+            // Pongs to our pings and pings from the client (answered by the
+            // transport itself) are only there to refresh last_seen.
             Message::Ping(_) | Message::Pong(_) => {}
         }
     }
@@ -169,7 +169,7 @@ async fn write_task(
 ) {
     let mut ticker = tokio::time::interval(app.cfg.ws_ping_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ticker.tick().await; // первый тик срабатывает мгновенно
+    ticker.tick().await; // the first tick fires immediately
 
     loop {
         tokio::select! {

@@ -1,11 +1,11 @@
-//! §14: пуш-уведомления — как разбудить абонента, у которого нет живого
-//! соединения.
+//! §14: push notifications — how to wake a subscriber that has no live
+//! connection.
 //!
-//! Реализаций две, и выбор между ними делает не сервер, а само приложение:
-//! зарегистрировало push-токен (`POST /me/push-token`) — его будят через
-//! [`FcmPush`]; не зарегистрировало — остаётся прежний способ с постоянным
-//! WebSocket-соединением, и до офлайн-абонента просто не дозваниваются.
-//! [`NoopPush`] работает, когда FCM не настроен на сервере вовсе.
+//! There are two implementations, and the app makes the choice, not the server:
+//! if it registered a push token (`POST /me/push-token`) it is woken through
+//! [`FcmPush`]; if it did not, the old way stays — a permanent WebSocket
+//! connection, and an offline subscriber simply cannot be reached.
+//! [`NoopPush`] is what runs when FCM is not configured on the server at all.
 
 use async_trait::async_trait;
 
@@ -25,7 +25,7 @@ pub trait PushSender: Send + Sync {
 #[error("push delivery failed: {0}")]
 pub struct PushError(pub String);
 
-/// MVP-реализация: никого не будит, только пишет в лог.
+/// MVP implementation: wakes nobody, only writes to the log.
 pub struct NoopPush;
 
 #[async_trait]

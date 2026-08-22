@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>justcall — отладочный клиент</title>
+<title>justcall — debug client</title>
 <style>
   body { font: 14px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; padding: 0 1rem; }
   fieldset { border: 1px solid #ccc; border-radius: 6px; margin-bottom: 1rem; }
@@ -28,55 +28,56 @@
 <h1>justcall</h1>
 
 <fieldset>
-  <legend>Соединение</legend>
-  <input id="login" placeholder="логин" size="12" value="alice">
-  <input id="password" type="password" placeholder="пароль" size="14">
-  <button id="connect">Войти и подключиться</button>
-  <button id="disconnect" disabled>Отключиться</button>
-  <p id="status">не подключён</p>
+  <legend>Connection</legend>
+  <input id="login" placeholder="login" size="12" value="alice">
+  <input id="password" type="password" placeholder="password" size="14">
+  <button id="connect">Sign in and connect</button>
+  <button id="disconnect" disabled>Disconnect</button>
+  <p id="status">not connected</p>
 </fieldset>
 
 <fieldset>
-  <legend>Мой номер</legend>
+  <legend>My number</legend>
   <input id="myphone" placeholder="+7 900 123-45-67" size="20" disabled>
-  <button id="savephone" disabled>Сохранить</button>
-  <button id="clearphone" disabled>Снять</button>
-  <p class="hint">Номер никто не проверяет — всё на доверии. Без своего номера
-    вас не увидит никто: добавить его к себе будет некому.</p>
+  <button id="savephone" disabled>Save</button>
+  <button id="clearphone" disabled>Clear</button>
+  <p class="hint">Nobody verifies the number — it is all on trust. Without a number
+    of your own nobody will see you: there is nothing for them to add.</p>
 </fieldset>
 
 <fieldset>
-  <legend>Мои контакты</legend>
-  <input id="newcontact" placeholder="номер знакомого" size="20" disabled>
-  <button id="addcontact" disabled>Добавить</button>
-  <div id="book" class="dim">войдите, чтобы увидеть записную книжку</div>
-  <p class="hint">Что за номером — учётка, чужой номер или опечатка — отсюда
-    не видно. Абонент появится в списке ниже, только когда добавит и ваш номер.</p>
+  <legend>My contacts</legend>
+  <input id="newcontact" placeholder="a friend's number" size="20" disabled>
+  <button id="addcontact" disabled>Add</button>
+  <div id="book" class="dim">sign in to see the address book</div>
+  <p class="hint">What stands behind a number — an account, somebody else's number or
+    a typo — is not visible here. A subscriber appears in the list below only once
+    they add your number too.</p>
 </fieldset>
 
 <fieldset>
-  <legend>Абоненты</legend>
-  <button id="refresh" disabled>Обновить список</button>
-  <div id="contacts" class="dim">войдите, чтобы увидеть список</div>
-  <p class="hint">Занятости здесь нет: занята линия или нет, видно только по
-    ответу на звонок.</p>
+  <legend>Subscribers</legend>
+  <button id="refresh" disabled>Refresh the list</button>
+  <div id="contacts" class="dim">sign in to see the list</div>
+  <p class="hint">There is no busy state here: whether the line is busy shows only in
+    the answer to a call.</p>
 </fieldset>
 
 <fieldset>
-  <legend>Звонок</legend>
-  <input id="peer" placeholder="кому (userId)" size="16" value="bob">
-  <button id="call" disabled>Позвонить</button>
-  <button id="accept" disabled>Принять</button>
-  <button id="reject" disabled>Отклонить</button>
-  <button id="hangup" disabled>Положить трубку</button>
+  <legend>Call</legend>
+  <input id="peer" placeholder="callee (userId)" size="16" value="bob">
+  <button id="call" disabled>Call</button>
+  <button id="accept" disabled>Accept</button>
+  <button id="reject" disabled>Reject</button>
+  <button id="hangup" disabled>Hang up</button>
 </fieldset>
 
 <fieldset>
-  <legend>Диагностика</legend>
-  <button id="testturn" disabled>Тест TURN</button>
-  <button id="dumpstats" disabled>Статистика ICE</button>
-  <button id="copylog">Скопировать лог</button>
-  <button id="clearlog">Очистить</button>
+  <legend>Diagnostics</legend>
+  <button id="testturn" disabled>Test TURN</button>
+  <button id="dumpstats" disabled>ICE statistics</button>
+  <button id="copylog">Copy the log</button>
+  <button id="clearlog">Clear</button>
 </fieldset>
 
 <audio id="remote" autoplay></audio>
@@ -88,14 +89,14 @@
 const $ = (id) => document.getElementById(id);
 const logBox = $("log");
 
-let ws = null;          // сигнальный сокет
-let token = null;       // JWT из /auth/login
-let turn = null;        // iceServers из ready
+let ws = null;          // the signalling socket
+let token = null;       // the JWT from /auth/login
+let turn = null;        // the iceServers from ready
 let pc = null;          // RTCPeerConnection
 let localStream = null;
 let call = null;        // { id, peer, role, answered }
-let pending = [];       // §15.2: кандидаты до setRemoteDescription буферизует клиент
-let gathered = null;    // счётчики локальных кандидатов по типам
+let pending = [];       // §15.2: the client buffers candidates until setRemoteDescription
+let gathered = null;    // counters of local candidates by type
 let statsTimer = null;
 
 function log(text, cls = "") {
@@ -122,8 +123,8 @@ function buttons({ connected = !!ws, incall = !!call, ringing = false }) {
   for (const id of ["myphone", "savephone", "clearphone", "newcontact", "addcontact"]) {
     $(id).disabled = !token;
   }
-  // Занят абонент или нет — здесь неизвестно и известно быть не должно:
-  // это выясняется только звонком.
+  // Whether a subscriber is busy is unknown here, and must stay unknown:
+  // that is settled only by calling.
   for (const btn of document.querySelectorAll("#contacts button, #book button")) {
     btn.disabled = !token || (btn.dataset.call === "true" && (!connected || incall));
   }
@@ -135,7 +136,7 @@ function send(msg) {
   ws.send(JSON.stringify(msg));
 }
 
-/// Разбор строки кандидата: тип, транспорт, адрес.
+/// Parsing a candidate line: type, transport, address.
 function candInfo(str) {
   const m = /^candidate:\S+ \d+ (\S+) \d+ (\S+) (\d+) typ (\w+)/i.exec(str || "");
   if (!m) return { typ: "?", proto: "?", addr: "?", text: str };
@@ -151,9 +152,9 @@ function describe(str) {
   return `${c.typ.padEnd(5)} ${c.proto} ${c.addr}` + (c.related ? ` (raddr ${c.related})` : "");
 }
 
-// ------------------------------------------------------------------ сигналинг
+// ----------------------------------------------------------------- signalling
 
-/// Вход по логину и паролю: сначала JWT, потом сокет с ним.
+/// Signing in with login and password: first the JWT, then the socket with it.
 $("connect").onclick = async () => {
   const login = $("login").value.trim();
   $("connect").disabled = true;
@@ -165,16 +166,16 @@ $("connect").onclick = async () => {
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
-      // Сервер намеренно не уточняет, логин неверен или пароль.
-      log(`вход не удался: HTTP ${res.status} ${body.code || ""} ${body.message || ""}`, "err");
-      if (res.status === 429) log("сработал лимит попыток входа, подождите минуту", "warn");
+      // The server deliberately does not say whether the login or the password is wrong.
+      log(`sign-in failed: HTTP ${res.status} ${body.code || ""} ${body.message || ""}`, "err");
+      if (res.status === 429) log("the sign-in attempt limit kicked in, wait a minute", "warn");
       return;
     }
     token = body.token;
-    log(`вход выполнен: ${body.userId}, роль ${body.role}, токен на ${body.expiresIn}s`, "ok");
+    log(`signed in: ${body.userId}, role ${body.role}, token valid for ${body.expiresIn}s`, "ok");
     openSocket();
   } catch (err) {
-    log("не достучаться до /auth/login: " + err, "err");
+    log("cannot reach /auth/login: " + err, "err");
   } finally {
     $("connect").disabled = false;
   }
@@ -182,20 +183,20 @@ $("connect").onclick = async () => {
 
 function openSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  // Браузерный WebSocket не умеет ставить заголовки — отсюда ?token=.
+  // A browser WebSocket cannot set headers — hence ?token=.
   ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(token)}`);
 
-  ws.onopen = () => { setStatus("подключён"); buttons({}); };
+  ws.onopen = () => { setStatus("connected"); buttons({}); };
   ws.onclose = (e) => {
-    log(`сокет закрыт (code=${e.code}${e.reason ? ", " + e.reason : ""})`, "err");
-    ws = null; teardown(); setStatus("не подключён"); buttons({});
+    log(`socket closed (code=${e.code}${e.reason ? ", " + e.reason : ""})`, "err");
+    ws = null; teardown(); setStatus("not connected"); buttons({});
   };
-  ws.onerror = () => log("ошибка сокета (истёкший или отозванный токен: 401 не даёт апгрейд)", "err");
+  ws.onerror = () => log("socket error (an expired or revoked token: a 401 gives no upgrade)", "err");
   ws.onmessage = (e) => {
     let msg;
-    try { msg = JSON.parse(e.data); } catch { return log("не-JSON от сервера", "err"); }
+    try { msg = JSON.parse(e.data); } catch { return log("non-JSON from the server", "err"); }
     log("← " + msg.type, "in");
-    handle(msg).catch((err) => log("сбой обработки " + msg.type + ": " + err, "err"));
+    handle(msg).catch((err) => log("failed to handle " + msg.type + ": " + err, "err"));
   };
 }
 
@@ -204,16 +205,16 @@ $("disconnect").onclick = () => { if (call) send({ type: "hangup", callId: call.
 async function handle(msg) {
   switch (msg.type) {
     case "ready":
-      // §15.7: iceServers берутся строго отсюда.
+      // §15.7: iceServers are taken strictly from here.
       turn = msg.turn;
-      setStatus(`подключён как ${msg.userId}`);
+      setStatus(`connected as ${msg.userId}`);
       log(`TURN urls: ${turn.urls.join(", ")}`);
-      log(`TURN username: ${turn.username} (ttl ${turn.ttlSecs}s, credential ${turn.credential.length} симв.)`, "dim");
+      log(`TURN username: ${turn.username} (ttl ${turn.ttlSecs}s, credential ${turn.credential.length} chars)`, "dim");
       checkTurnUrls();
       if (msg.activeCall) {
         call = { id: msg.activeCall.callId, peer: msg.activeCall.peer, role: msg.activeCall.role, answered: true };
-        setStatus(`восстановлен звонок с ${call.peer} (${msg.activeCall.status})`);
-        log(`восстановлен звонок ${call.id} с ${call.peer}, роль ${call.role}`, "warn");
+        setStatus(`restored the call with ${call.peer} (${msg.activeCall.status})`);
+        log(`restored the call ${call.id} with ${call.peer}, role ${call.role}`, "warn");
       }
       buttons({});
       refreshMe();
@@ -225,61 +226,61 @@ async function handle(msg) {
       call = { id: msg.callId, peer: msg.from, role: "callee", answered: false };
       newPeerConnection();
       await pc.setRemoteDescription({ type: "offer", sdp: msg.sdp });
-      log(`remoteDescription (offer) установлен, m-линий: ${(msg.sdp.match(/^m=/gm) || []).length}`, "dim");
+      log(`remoteDescription (offer) set, m-lines: ${(msg.sdp.match(/^m=/gm) || []).length}`, "dim");
       await flush();
-      setStatus(`входящий от ${msg.from}`);
+      setStatus(`incoming from ${msg.from}`);
       buttons({ ringing: true });
-      // §15.3: только когда UI действительно показан.
+      // §15.3: only once the UI is actually shown.
       send({ type: "ringing", callId: call.id });
       break;
 
     case "ringing":
-      setStatus(`${call?.peer ?? ""} — идёт вызов…`);
+      setStatus(`${call?.peer ?? ""} — ringing…`);
       break;
 
     case "accepted":
       await pc.setRemoteDescription({ type: "answer", sdp: msg.sdp });
-      log("remoteDescription (answer) установлен", "dim");
+      log("remoteDescription (answer) set", "dim");
       await flush();
       if (call) call.answered = true;
-      setStatus(`соединение с ${call?.peer ?? ""}…`);
+      setStatus(`connecting to ${call?.peer ?? ""}…`);
       break;
 
     case "candidate": {
       const info = describe(msg.candidate?.candidate);
       if (pc && pc.remoteDescription) {
-        try { await pc.addIceCandidate(msg.candidate); log("  удалённый кандидат: " + info, "dim"); }
-        catch (e) { log("  addIceCandidate отвергнут: " + info + " — " + e, "err"); }
+        try { await pc.addIceCandidate(msg.candidate); log("  remote candidate: " + info, "dim"); }
+        catch (e) { log("  addIceCandidate rejected: " + info + " — " + e, "err"); }
       } else {
         pending.push(msg.candidate);
-        log(`  удалённый кандидат в буфере (${pending.length}): ` + info, "dim");
+        log(`  remote candidate buffered (${pending.length}): ` + info, "dim");
       }
       break;
     }
 
     case "ended":
-      log(`звонок завершён: ${msg.reason}`, msg.reason === "timeout" ? "err" : "");
+      log(`call ended: ${msg.reason}`, msg.reason === "timeout" ? "err" : "");
       if (msg.reason === "timeout") diagnoseTimeout();
-      setStatus(`звонок завершён: ${msg.reason}`);
+      setStatus(`call ended: ${msg.reason}`);
       teardown();
-      // Обе стороны освободились — в списке это должно быть видно.
+      // Both sides are free again — the list should show it.
       refreshContacts();
       break;
 
     case "error":
       log(`error ${msg.code}: ${msg.message}`, "err");
-      // Отказ означает, что наш снимок присутствия устарел.
+      // A refusal means our presence snapshot is out of date.
       if (msg.code === "user_offline" || msg.code === "busy") {
-        // Единственное место, где вообще становится известно, что абонент
-        // занят, — и известно это только тому, кто ему позвонил.
-        setStatus(msg.code === "busy" ? "Линия занята" : "Абонент не в сети");
+        // The only place where it becomes known at all that a subscriber is
+        // busy — and it is known only to whoever called them.
+        setStatus(msg.code === "busy" ? "The line is busy" : "The subscriber is offline");
         teardown();
         refreshContacts();
       }
       break;
 
     case "closed":
-      log(`соединение закрыто сервером: ${msg.reason}`, "err");
+      log(`the connection was closed by the server: ${msg.reason}`, "err");
       break;
   }
 }
@@ -293,32 +294,33 @@ function newPeerConnection() {
   });
 
   pc.onicecandidate = (e) => {
-    if (!e.candidate) { log("сбор кандидатов завершён (null-кандидат)", "dim"); return; }
+    if (!e.candidate) { log("candidate gathering finished (null candidate)", "dim"); return; }
     const info = candInfo(e.candidate.candidate);
     gathered[info.typ] = (gathered[info.typ] || 0) + 1;
-    log("  локальный кандидат: " + describe(e.candidate.candidate), "dim");
+    log("  local candidate: " + describe(e.candidate.candidate), "dim");
     if (call) send({ type: "candidate", callId: call.id, candidate: e.candidate.toJSON() });
   };
 
-  // Главный диагностический сигнал: сюда попадают отказы самого TURN.
+  // The main diagnostic signal: refusals from TURN itself land here.
   pc.onicecandidateerror = (e) => {
     const hint = e.errorCode === 401 || e.errorCode === 403
-      ? " → сервер не принял креды (проверьте TURN_SECRET против static-auth-secret)"
-      : e.errorCode >= 700 ? " → до сервера не достучались (UDP закрыт? не тот порт/хост?)" : "";
-    log(`ICE-ошибка от ${e.url}: ${e.errorCode} ${e.errorText}${hint}`, "err");
+      ? " → the server rejected the credentials (check TURN_SECRET against static-auth-secret)"
+      : e.errorCode >= 700 ? " → the server could not be reached (UDP blocked? wrong port/host?)" : "";
+    log(`ICE error from ${e.url}: ${e.errorCode} ${e.errorText}${hint}`, "err");
   };
 
   pc.onicegatheringstatechange = () => {
     log("iceGatheringState = " + pc.iceGatheringState);
     if (pc.iceGatheringState === "complete") {
       const total = Object.values(gathered).reduce((a, b) => a + b, 0);
-      log(`собрано кандидатов: ${JSON.stringify(gathered)}`, total ? "ok" : "err");
+      log(`candidates gathered: ${JSON.stringify(gathered)}`, total ? "ok" : "err");
       if (!total) {
-        log("кандидатов нет вообще — сеть недоступна, звонок не состоится.", "err");
+        log("no candidates at all — the network is unreachable, the call will not happen.", "err");
       } else if (!gathered.relay) {
-        // Не фатально: пайплайн дефолтный, хватит host/srflx, если сети сойдутся.
-        log("relay-кандидатов нет — обход NAT будет только через host/srflx." +
-            " Смотрите «ICE-ошибка» выше: 401 — креды, 701 — сеть/порт.", "warn");
+        // Not fatal: the pipeline is the default one, host/srflx suffice if the
+        // networks line up.
+        log("no relay candidates — NAT traversal will rely on host/srflx only." +
+            " See \"ICE error\" above: 401 is credentials, 701 is network/port.", "warn");
       }
     }
   };
@@ -326,13 +328,13 @@ function newPeerConnection() {
   pc.oniceconnectionstatechange = () => {
     const s = pc.iceConnectionState;
     log("iceConnectionState = " + s, s === "failed" ? "err" : s === "connected" ? "ok" : "");
-    if (s === "failed") log("ICE не сошёлся: у сторон нет ни одной рабочей пары кандидатов.", "err");
+    if (s === "failed") log("ICE did not converge: the sides share no working candidate pair.", "err");
   };
 
   pc.onsignalingstatechange = () => log("signalingState = " + pc.signalingState, "dim");
 
   pc.ontrack = (e) => {
-    log(`получена входящая дорожка: ${e.track.kind}`, "ok");
+    log(`incoming track received: ${e.track.kind}`, "ok");
     $("remote").srcObject = e.streams[0];
   };
 
@@ -350,25 +352,25 @@ function newPeerConnection() {
 async function flush() {
   const queued = pending;
   pending = [];
-  if (queued.length) log(`применяем ${queued.length} буферизованных кандидатов`, "dim");
+  if (queued.length) log(`applying ${queued.length} buffered candidates`, "dim");
   for (const c of queued) {
     try { await pc.addIceCandidate(c); }
-    catch (e) { log("addIceCandidate отвергнут: " + e, "err"); }
+    catch (e) { log("addIceCandidate rejected: " + e, "err"); }
   }
 }
 
 async function microphone() {
   if (!navigator.mediaDevices) {
-    throw new Error("navigator.mediaDevices недоступен: нужен https или http://localhost");
+    throw new Error("navigator.mediaDevices is unavailable: https or http://localhost is required");
   }
   localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  log(`микрофон получен: ${localStream.getTracks().map((t) => t.label || t.kind).join(", ")}`);
+  log(`microphone acquired: ${localStream.getTracks().map((t) => t.label || t.kind).join(", ")}`);
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
 }
 
-// -------------------------------------------------------------- своя учётка
+// -------------------------------------------------------------- own account
 
-/// Обёртка над ручками, которым нужен токен: один разбор ошибки на всех.
+/// A wrapper over the endpoints that need a token: one error parser for all.
 async function api(method, path, body) {
   const res = await fetch(path, {
     method,
@@ -383,14 +385,14 @@ async function api(method, path, body) {
   return data;
 }
 
-/// Свой номер. Проверки владения нет — сервер верит на слово, поэтому
-/// единственный отказ по существу здесь `phone_taken`.
+/// One's own number. There is no ownership check — the server takes your word,
+/// so the only refusal on the merits here is `phone_taken`.
 async function refreshMe() {
   if (!token) return;
   try {
     const me = await api("GET", "/me");
     $("myphone").value = me.phone || "";
-    if (!me.phone) log("свой номер не задан: пока его нет, справочник будет пуст", "warn");
+    if (!me.phone) log("no number of your own: while there is none the directory stays empty", "warn");
   } catch (err) { log("/me: " + err, "err"); }
 }
 
@@ -398,21 +400,21 @@ $("savephone").onclick = async () => {
   try {
     const me = await api("PUT", "/me/phone", { phone: $("myphone").value.trim() });
     $("myphone").value = me.phone || "";
-    log(`свой номер: ${me.phone}`, "ok");
+    log(`your number: ${me.phone}`, "ok");
     refreshContacts();
-  } catch (err) { log("номер не сохранён: " + err, "err"); }
+  } catch (err) { log("the number was not saved: " + err, "err"); }
 };
 
 $("clearphone").onclick = async () => {
   try {
     await api("PUT", "/me/phone", { phone: null });
     $("myphone").value = "";
-    log("номер снят: теперь вас не видит никто", "warn");
+    log("the number is cleared: nobody sees you now", "warn");
     refreshContacts();
-  } catch (err) { log("номер не снят: " + err, "err"); }
+  } catch (err) { log("the number was not cleared: " + err, "err"); }
 };
 
-// ---------------------------------------------------------- записная книжка
+// ------------------------------------------------------------- address book
 
 async function refreshBook() {
   if (!token) return;
@@ -426,21 +428,21 @@ $("addcontact").onclick = async () => {
   if (!phone) return;
   try {
     const book = await api("POST", "/me/contacts", { phone });
-    log(book.changed ? `номер ${phone} добавлен` : `номер ${phone} уже был в списке`,
+    log(book.changed ? `number ${phone} added` : `number ${phone} was in the list already`,
         book.changed ? "ok" : "dim");
     $("newcontact").value = "";
     renderBook(book.contacts);
-    // Абонент появится в справочнике, только если он тоже добавил ваш номер.
+    // The subscriber appears in the directory only if they added your number too.
     refreshContacts();
-  } catch (err) { log("контакт не добавлен: " + err, "err"); }
+  } catch (err) { log("the contact was not added: " + err, "err"); }
 };
 
 async function removeContact(phone) {
   try {
     renderBook((await api("DELETE", "/me/contacts", { phone })).contacts);
-    log(`номер ${phone} удалён`);
+    log(`number ${phone} removed`);
     refreshContacts();
-  } catch (err) { log("контакт не удалён: " + err, "err"); }
+  } catch (err) { log("the contact was not removed: " + err, "err"); }
 }
 
 function renderBook(contacts) {
@@ -449,7 +451,7 @@ function renderBook(contacts) {
   box.className = "";
   if (!contacts.length) {
     box.className = "dim";
-    box.textContent = "список пуст: добавьте номера тех, кому собираетесь звонить";
+    box.textContent = "the list is empty: add the numbers of the people you intend to call";
     return;
   }
   for (const phone of contacts) {
@@ -459,7 +461,7 @@ function renderBook(contacts) {
     label.textContent = "+" + phone;
     const btn = document.createElement("button");
     btn.textContent = "×";
-    btn.title = "удалить из контактов";
+    btn.title = "remove from contacts";
     btn.onclick = () => removeContact(phone);
     row.append(label, btn);
     box.append(row);
@@ -467,18 +469,18 @@ function renderBook(contacts) {
   buttons({});
 }
 
-// ------------------------------------------------------------------ абоненты
+// ---------------------------------------------------------------- subscribers
 
-/// Справочник — снимок, а не подписка: сервер не рассылает смену присутствия,
-/// поэтому список обновляется вручную и после отказов user_offline/busy.
-/// В списке только взаимные контакты, и занятости в нём нет: два «занят»
-/// рядом выдавали бы, что эти двое разговаривают друг с другом.
+/// The directory is a snapshot, not a subscription: the server does not broadcast
+/// presence changes, so the list is refreshed by hand and after user_offline/busy
+/// refusals. The list holds mutual contacts only, and no busy state: two "busy"
+/// rows side by side would betray that those two are talking to each other.
 async function refreshContacts() {
   if (!token) return;
   try {
     renderContacts((await api("GET", "/users")).users);
   } catch (err) {
-    log("справочник недоступен: " + err, "err");
+    log("the directory is unavailable: " + err, "err");
   }
 }
 
@@ -488,7 +490,7 @@ function renderContacts(users) {
   box.className = "";
   if (!users.length) {
     box.className = "dim";
-    box.textContent = "пусто: абонент появится здесь, когда вы добавите его номер, а он — ваш";
+    box.textContent = "empty: a subscriber shows up here once you add their number and they add yours";
     return;
   }
   for (const user of users) {
@@ -503,11 +505,11 @@ function renderContacts(users) {
     phone.textContent = "+" + user.phone;
     const status = document.createElement("span");
     status.className = online ? "free" : "away";
-    status.textContent = online ? "в сети" : "офлайн";
+    status.textContent = online ? "online" : "offline";
 
     const btn = document.createElement("button");
-    btn.textContent = "Позвонить";
-    // Офлайн-абоненту звонить можно: это честный способ увидеть user_offline.
+    btn.textContent = "Call";
+    // Calling an offline subscriber is allowed: an honest way to see user_offline.
     btn.dataset.call = "true";
     btn.onclick = () => placeCall(user.userId);
 
@@ -532,9 +534,9 @@ $("call").onclick = async () => {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
     send({ type: "invite", callId: call.id, to: call.peer, sdp: offer.sdp });
-    setStatus(`вызываем ${call.peer}…`);
+    setStatus(`calling ${call.peer}…`);
     buttons({});
-  } catch (err) { log("не удалось начать звонок: " + err, "err"); teardown(); }
+  } catch (err) { log("could not start the call: " + err, "err"); teardown(); }
 };
 
 $("accept").onclick = async () => {
@@ -544,9 +546,9 @@ $("accept").onclick = async () => {
     await pc.setLocalDescription(answer);
     call.answered = true;
     send({ type: "accept", callId: call.id, sdp: answer.sdp });
-    setStatus(`соединение с ${call.peer}…`);
+    setStatus(`connecting to ${call.peer}…`);
     buttons({});
-  } catch (err) { log("не удалось принять звонок: " + err, "err"); }
+  } catch (err) { log("could not accept the call: " + err, "err"); }
 };
 
 $("reject").onclick = () => { send({ type: "reject", callId: call.id, reason: "declined" }); teardown(); };
@@ -568,47 +570,47 @@ function teardown() {
   buttons({});
 }
 
-// --------------------------------------------------------------- диагностика
+// --------------------------------------------------------------- diagnostics
 
-/// Какой путь ICE выбрал на самом деле: host/srflx — напрямую, relay — через coturn.
+/// Which path ICE actually chose: host/srflx is direct, relay goes through coturn.
 async function dumpStats() {
-  if (!pc) return log("нет активного PeerConnection", "err");
+  if (!pc) return log("no active PeerConnection", "err");
   const report = await pc.getStats();
   let pair = null;
   report.forEach((r) => {
     if (r.type === "candidate-pair" && r.state === "succeeded" && (r.nominated || !pair)) pair = r;
   });
   if (!pair) {
-    log("рабочей пары кандидатов нет", "err");
+    log("there is no working candidate pair", "err");
     report.forEach((r) => {
-      if (r.type === "local-candidate") log(`  локальный: ${r.candidateType} ${r.protocol} ${r.address}:${r.port}`, "dim");
-      if (r.type === "remote-candidate") log(`  удалённый: ${r.candidateType} ${r.protocol} ${r.address}:${r.port}`, "dim");
+      if (r.type === "local-candidate") log(`  local: ${r.candidateType} ${r.protocol} ${r.address}:${r.port}`, "dim");
+      if (r.type === "remote-candidate") log(`  remote: ${r.candidateType} ${r.protocol} ${r.address}:${r.port}`, "dim");
     });
     return;
   }
   const l = report.get(pair.localCandidateId), r = report.get(pair.remoteCandidateId);
   const viaTurn = l?.candidateType === "relay" || r?.candidateType === "relay";
-  log(`пара: ${l?.candidateType}/${l?.protocol}${l?.relayProtocol ? "(" + l.relayProtocol + ")" : ""}` +
+  log(`pair: ${l?.candidateType}/${l?.protocol}${l?.relayProtocol ? "(" + l.relayProtocol + ")" : ""}` +
       ` ↔ ${r?.candidateType}/${r?.protocol}, rtt=${Math.round((pair.currentRoundTripTime || 0) * 1000)}ms`,
       "ok");
-  log(viaTurn ? "  путь идёт через coturn (relay)" : "  путь прямой, coturn не задействован", "dim");
+  log(viaTurn ? "  the path goes through coturn (relay)" : "  the path is direct, coturn is not involved", "dim");
   report.forEach((r) => {
     if (r.type === "inbound-rtp" && r.kind === "audio")
-      log(`  входящий звук: пакетов ${r.packetsReceived}, потеряно ${r.packetsLost}, байт ${r.bytesReceived}`,
+      log(`  incoming audio: packets ${r.packetsReceived}, lost ${r.packetsLost}, bytes ${r.bytesReceived}`,
           r.bytesReceived > 0 ? "ok" : "warn");
     if (r.type === "outbound-rtp" && r.kind === "audio")
-      log(`  исходящий звук: пакетов ${r.packetsSent}, байт ${r.bytesSent}`, "dim");
+      log(`  outgoing audio: packets ${r.packetsSent}, bytes ${r.bytesSent}`, "dim");
   });
 }
 
 function startStatsTimer() { stopStatsTimer(); statsTimer = setInterval(dumpStats, 5000); }
 function stopStatsTimer() { if (statsTimer) clearInterval(statsTimer); statsTimer = null; }
 
-/// Самостоятельная проверка TURN, без звонка. Единственное место, где relay
-/// форсируется намеренно: иначе проба не отличит рабочий coturn от неотвечающего.
+/// A standalone TURN check, with no call. The only place where relay is forced
+/// on purpose: otherwise the probe cannot tell a working coturn from a silent one.
 $("testturn").onclick = async () => {
-  if (!turn) return log("сначала подключитесь: iceServers приходят в ready", "err");
-  log("=== проба TURN (сбор relay-кандидатов; на сами звонки не влияет) ===");
+  if (!turn) return log("connect first: iceServers arrive in ready", "err");
+  log("=== TURN probe (gathering relay candidates; calls are unaffected) ===");
   const probe = new RTCPeerConnection({
     iceServers: [{ urls: turn.urls, username: turn.username, credential: turn.credential }],
     iceTransportPolicy: "relay",
@@ -617,9 +619,9 @@ $("testturn").onclick = async () => {
   probe.onicecandidate = (e) => {
     if (!e.candidate) return;
     found++;
-    log("  проба: " + describe(e.candidate.candidate), "dim");
+    log("  probe: " + describe(e.candidate.candidate), "dim");
   };
-  probe.onicecandidateerror = (e) => log(`  проба: ${e.url} → ${e.errorCode} ${e.errorText}`, "err");
+  probe.onicecandidateerror = (e) => log(`  probe: ${e.url} → ${e.errorCode} ${e.errorText}`, "err");
   probe.createDataChannel("probe");
   await probe.setLocalDescription(await probe.createOffer());
 
@@ -627,41 +629,41 @@ $("testturn").onclick = async () => {
   while (probe.iceGatheringState !== "complete" && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 200));
   }
-  log(found ? `проба TURN: получено relay-кандидатов ${found} — TURN работает` : "проба TURN: relay-кандидатов НЕТ",
+  log(found ? `TURN probe: ${found} relay candidates received — TURN works` : "TURN probe: NO relay candidates",
       found ? "ok" : "err");
   probe.close();
 };
 
 $("dumpstats").onclick = dumpStats;
 $("copylog").onclick = () => navigator.clipboard.writeText(logBox.innerText).then(
-  () => log("лог скопирован"), (e) => log("копирование не удалось: " + e, "err"));
+  () => log("the log has been copied"), (e) => log("copying failed: " + e, "err"));
 $("clearlog").onclick = () => { logBox.textContent = ""; };
 
 function diagnoseTimeout() {
   if (!gathered) return;
   const total = Object.values(gathered).reduce((a, b) => a + b, 0);
-  if (!total) log("причина: своих кандидатов нет вообще — сеть или доступ к ней.", "err");
+  if (!total) log("the reason: no candidates of our own at all — the network or access to it.", "err");
   else if (!gathered.relay)
-    log("своих relay-кандидатов не было: прямой путь не сложился, а запасного через coturn" +
-        " не нашлось. Нажмите «Тест TURN».", "err");
-  else log("свои кандидаты, включая relay, собрались; значит дело в стороне собеседника" +
-           " или в обмене кандидатами.", "warn");
+    log("there were no relay candidates of our own: the direct path did not work out" +
+        " and no fallback through coturn was found. Press \"Test TURN\".", "err");
+  else log("our candidates, relay included, were gathered; so it is the other side" +
+           " or the candidate exchange.", "warn");
 }
 
-/// Проверки окружения, которые чаще всего и оказываются причиной.
+/// The environment checks that most often turn out to be the reason.
 function preflight() {
   log(`origin ${location.origin}, secureContext=${window.isSecureContext}`, "dim");
   if (!window.isSecureContext) {
-    log("НЕ secure context: getUserMedia работает только по https или на http://localhost.", "err");
+    log("NOT a secure context: getUserMedia works only over https or on http://localhost.", "err");
   }
-  if (!navigator.mediaDevices) log("navigator.mediaDevices отсутствует — микрофон недоступен.", "err");
-  if (!window.RTCPeerConnection) log("WebRTC в этом браузере недоступен.", "err");
+  if (!navigator.mediaDevices) log("navigator.mediaDevices is missing — the microphone is unavailable.", "err");
+  if (!window.RTCPeerConnection) log("WebRTC is unavailable in this browser.", "err");
 }
 
 function checkTurnUrls() {
   for (const url of turn.urls) {
-    if (/^turns:/.test(url) && !/:443/.test(url)) log(`${url}: turns не на 443 — часто режется фаерволами`, "warn");
-    if (/example\.com/.test(url)) log(`${url}: адрес из шаблона .env.example, замените на настоящий`, "err");
+    if (/^turns:/.test(url) && !/:443/.test(url)) log(`${url}: turns not on 443 — often blocked by firewalls`, "warn");
+    if (/example\.com/.test(url)) log(`${url}: an address from the .env.example template, replace it with a real one`, "err");
   }
 }
 

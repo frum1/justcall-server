@@ -1,4 +1,4 @@
-//! Точка входа сервера: конфигурация, роутер, аккуратное завершение.
+//! The server entry point: configuration, router, graceful shutdown.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -27,18 +27,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    // Путь нужен дальше: в него дописываются секреты, если их не задали.
-    // Файла может не быть — тогда его создадут в рабочем каталоге. А если
-    // файл есть, но в нём кривая строка (например, значение с пробелом без
-    // кавычек), dotenvy молча останавливает разбор на ней и отдаёт все
-    // переменные до этой строки — а те, что дальше, тихо становятся
-    // умолчаниями. Из этого молчания потом час собирают «сервер получает
-    // null» — поэтому здесь не молчим.
+    // The path is needed later: missing secrets are appended to it. The file
+    // may not exist — then it is created in the working directory. And if the
+    // file does exist but holds a broken line (a value with a space and no
+    // quotes, say), dotenvy silently stops parsing there and returns every
+    // variable before that line — while the ones after it quietly fall back to
+    // defaults. That silence later costs an hour of "the server gets null" —
+    // so we do not stay silent here.
     let env_file = match dotenvy::dotenv() {
         Ok(path) => path,
         Err(err) if err.not_found() => std::path::PathBuf::from(".env"),
         Err(err) => {
-            tracing::error!(%err, "не удалось разобрать .env: часть переменных не загрузится");
+            tracing::error!(%err, "cannot parse .env: some variables will not be loaded");
             return Err(err.into());
         }
     };
@@ -52,14 +52,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              or send an invite with `justcallctl invite create`"
         );
     }
-    // §14: будильник для офлайн-абонента. Без сервисного аккаунта Firebase
-    // остаётся заглушка — и тогда клиенту нужен постоянный WebSocket.
-    // Ключ разбирается здесь же: испорченный PEM должен ронять запуск.
+    // §14: the wake-up call for an offline subscriber. Without a Firebase
+    // service account a stub remains — and then the client needs a permanent
+    // WebSocket. The key is parsed right here: a broken PEM must fail the start.
     let push: Arc<dyn PushSender> = match &cfg.fcm {
         Some(fcm) => Arc::new(FcmPush::new(fcm, Arc::clone(&users))?),
         None => Arc::new(NoopPush),
     };
-    // Справочник — то же хранилище: кто кому виден, решают взаимные контакты.
+    // The directory is the same store: mutual contacts decide who sees whom.
     let registry = Registry::new(
         Arc::clone(&cfg),
         push,
@@ -85,8 +85,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState::new(Arc::clone(&cfg), users, Arc::clone(&registry));
 
-    // Отладочная страница — только по явному разрешению. `/i` не в счёт:
-    // ссылка-приглашение боевая, и без неё регистрации не будет.
+    // The debug page only on an explicit opt-in. `/i` does not count: the
+    // invite link is production, and without it nobody registers.
     let mut http = Router::new()
         .route("/i", get(invite_page))
         .route("/healthz", get(healthz))
@@ -97,8 +97,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let app = Router::new()
-        // `/ws` живёт часами и стоит в стороне от таймаута на запрос;
-        // ограничения на его кадры — свои (§13, MAX_MSG_BYTES).
+        // `/ws` lives for hours and stands apart from the request timeout;
+        // its frames have limits of their own (§13, MAX_MSG_BYTES).
         .route("/ws", get(ws::ws_handler))
         .merge(
             http.layer(middleware::from_fn(time_limit))
@@ -117,21 +117,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// §5.1. Без аутентификации — и поэтому без единой цифры.
+/// §5.1. No authentication — and therefore not a single number.
 ///
-/// Счётчики отсюда убраны намеренно. Ручка открыта всему свету, а по
-/// «звонков: 1» видно, что прямо сейчас кто-то разговаривает: то же самое
-/// знание, ради сокрытия которого из справочника убрана занятость. Кому
-/// положено — смотрит `/admin/users` и `/admin/calls`.
+/// The counters are deliberately gone. The endpoint is open to the world, and
+/// "calls: 1" reveals that somebody is talking right now — the very knowledge
+/// that busy state was removed from the directory to hide. Those who are
+/// entitled look at `/admin/users` and `/admin/calls`.
 async fn healthz() -> Json<serde_json::Value> {
     Json(json!({ "status": "ok" }))
 }
 
-/// Отладочная страница на две вкладки (Приложение A, п. 6). Роутится только
-/// при `DEBUG_UI`.
+/// The two-tab debug page (Appendix A, item 6). Routed only under `DEBUG_UI`.
 async fn index() -> Response {
-    // Скрипт и стили в самой странице, внешних источников нет вовсе;
-    // `connect-src` открыт для WebSocket, без него отладчику не работать.
+    // Script and styles live in the page itself, there are no external sources
+    // at all; `connect-src` is open for the WebSocket, the debugger needs it.
     page(
         include_str!("../static/index.html"),
         "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
@@ -140,9 +139,9 @@ async fn index() -> Response {
     )
 }
 
-/// Страница приглашения. Сам токен лежит в якоре (`/i#<токен>`), который
-/// браузер серверу не отправляет, — сюда приходит запрос без секрета,
-/// а достаёт его уже JavaScript на странице.
+/// The invite page. The token itself sits in the fragment (`/i#<token>`), which
+/// the browser never sends to the server — the request arrives without the
+/// secret, and the JavaScript on the page is what picks it up.
 async fn invite_page() -> Response {
     page(
         include_str!("../static/invite.html"),
@@ -151,8 +150,8 @@ async fn invite_page() -> Response {
     )
 }
 
-/// Страница со своей политикой: у HTML она мягче общей `default-src 'none'`,
-/// которую [`harden`] ставит всему остальному.
+/// A page with a policy of its own: for HTML it is softer than the blanket
+/// `default-src 'none'` [`harden`] puts on everything else.
 fn page(body: &'static str, csp: &'static str) -> Response {
     (
         [
@@ -164,8 +163,8 @@ fn page(body: &'static str, csp: &'static str) -> Response {
         .into_response()
 }
 
-/// Android App Links: файл готовит владелец приложения, мы только отдаём его.
-/// Пока не настроен — 404, это нормальное состояние до появления клиента.
+/// Android App Links: the app owner prepares the file, we only serve it.
+/// Until it is configured — 404, a normal state before the client exists.
 async fn assetlinks(State(app): State<AppState>) -> Response {
     let Some(path) = app.cfg.assetlinks_file.as_deref() else {
         return (StatusCode::NOT_FOUND, "assetlinks are not configured\n").into_response();
@@ -179,12 +178,12 @@ async fn assetlinks(State(app): State<AppState>) -> Response {
     }
 }
 
-/// Потолок времени на запрос: без него зависший обработчик держит соединение
-/// сколько угодно, а сервер — работу, за которой никто не придёт.
+/// The time ceiling for a request: without it a stuck handler holds the
+/// connection indefinitely, and the server holds work nobody will come for.
 ///
-/// Отмена таймера не прерывает начатый argon2 (блокирующую задачу не отменить),
-/// но клиент получает ответ, а не тишину; счёт одновременных хешей ограничен
-/// отдельно.
+/// Firing the timer does not abort an argon2 already running (a blocking task
+/// cannot be cancelled), but the client gets an answer instead of silence; the
+/// number of concurrent hashes is capped separately.
 async fn time_limit(req: Request, next: Next) -> Response {
     match tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
         Ok(response) => response,
@@ -196,10 +195,10 @@ async fn time_limit(req: Request, next: Next) -> Response {
     }
 }
 
-/// Заголовки, которые дешевле поставить самим, чем надеяться на прокси.
+/// Headers that are cheaper to set ourselves than to hope a proxy sets them.
 ///
-/// Ставятся только если ответ не назначил своего: у HTML-страниц политика
-/// собственная (см. [`page`]), у всего остального — запрет на всё.
+/// Applied only when the response did not set its own: HTML pages have a policy
+/// of their own (see [`page`]), everything else gets a blanket denial.
 async fn harden(req: Request, next: Next) -> Response {
     const HEADERS: [(HeaderName, &str); 5] = [
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -209,7 +208,7 @@ async fn harden(req: Request, next: Next) -> Response {
             header::CONTENT_SECURITY_POLICY,
             "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         ),
-        // В ответах ходят токены; кешировать их не должен никто.
+        // Responses carry tokens; nobody should be caching them.
         (header::CACHE_CONTROL, "no-store"),
     ];
 
@@ -223,41 +222,47 @@ async fn harden(req: Request, next: Next) -> Response {
     response
 }
 
-/// То, что при боевом запуске стоит увидеть в логе один раз, а не в отчёте
-/// об инциденте.
+/// The things worth seeing once in the log of a production start, rather than
+/// in an incident report.
 fn warn_about_exposure(cfg: &Config, env_file: &Path) {
     if cfg.debug_ui {
         tracing::warn!(
-            "DEBUG_UI=true: отладочная страница на / и приём токена в ?token= включены. \
-             В бою выключите: query-строка с токеном оседает в логах прокси"
+            "DEBUG_UI=true: the debug page at / and accepting the token in ?token= \
+             are on. Turn them off in production: a query string with a token \
+             settles in the proxy logs"
         );
     }
     if !cfg.bind_addr.ip().is_loopback() {
         tracing::warn!(
             bind = %cfg.bind_addr,
-            "сервер слушает не только на loopback, а TLS он не умеет. Если этот адрес \
-             доступен снаружи в обход обратного прокси, пароли и токены идут открытым \
-             текстом: слушайте 127.0.0.1 и терминируйте TLS на прокси"
+            "the server listens beyond loopback and speaks no TLS. If this address \
+             is reachable from outside, bypassing the reverse proxy, passwords and \
+             tokens travel in the clear: listen on 127.0.0.1 and terminate TLS on \
+             the proxy"
         );
     }
-    for path in [env_file, Path::new(&cfg.users_db)] {
+    let mut secret_files = vec![env_file, Path::new(&cfg.users_db)];
+    if let Some(fcm) = &cfg.fcm {
+        secret_files.push(Path::new(&fcm.source_path));
+    }
+    for path in secret_files {
         warn_if_readable_by_others(path);
     }
 }
 
-/// Секреты и хеши паролей — дело владельца процесса и больше ничьё.
+/// Secrets and password hashes are the process owner's business and nobody else's.
 #[cfg(unix)]
 fn warn_if_readable_by_others(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
     let Ok(meta) = std::fs::metadata(path) else {
-        return; // файла может не быть — это не наша забота здесь
+        return; // the file may not exist — not our concern here
     };
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         tracing::warn!(
             path = %path.display(), mode = format!("{mode:o}"),
-            "файл с секретами читают не только владелец: chmod 600"
+            "a file with secrets is readable beyond its owner: chmod 600"
         );
     }
 }
@@ -285,8 +290,8 @@ async fn shutdown(registry: Arc<Registry>) {
         _ = terminate => {}
     }
 
-    // §2: при рестарте сервера все звонки считаются завершёнными — сообщаем
-    // об этом клиентам, пока сокеты живы.
+    // §2: on a server restart every call counts as ended — we tell the clients
+    // while the sockets are still alive.
     tracing::info!("shutdown signal received, closing connections");
     registry.shutdown().await;
 }

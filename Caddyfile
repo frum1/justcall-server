@@ -1,0 +1,39 @@
+{$DOMAIN} {
+	encode gzip
+
+	# The admin API is not for the internet: it hands out logins, phone numbers
+	# and call_ids, and matching those up shows who is talking to whom.
+	# `justcallctl calls/online/status` runs inside the app container, not from
+	# outside, so outside access is not needed at all.
+	@admin path /admin/*
+	handle @admin {
+		@outside not remote_ip 127.0.0.1/32 ::1 10.0.0.0/8
+		respond @outside 404
+		reverse_proxy app:8080
+	}
+
+	handle {
+		reverse_proxy app:8080
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	# An invite token lives in the link fragment and never reaches the server,
+	# but there is still no reason to log query strings.
+	log {
+		output file /data/access.log
+		format filter {
+			request>uri query {
+				delete token
+			}
+		}
+	}
+}
+
+# Rate limiting sign-in attempts per IP (on top of the per-login limit in the
+# server itself) needs the caddy-ratelimit module, which the caddy:2-alpine
+# image does not carry — it has to be built with xcaddy. Everything works
+# without it, the limit just stays per-login only (see DEPLOYMENT.md).

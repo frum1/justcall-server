@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>justcall — регистрация по приглашению</title>
+<title>justcall — registration by invite</title>
 <style>
   body { font: 15px/1.55 system-ui, sans-serif; margin: 3rem auto; max-width: 26rem;
          padding: 0 1.2rem; color: #1a1a1a; background: #fff; }
@@ -31,21 +31,21 @@
 </head>
 <body>
 <h1>justcall</h1>
-<p class="lead" id="lead">Проверяем приглашение…</p>
+<p class="lead" id="lead">Checking the invite…</p>
 
 <form id="form" class="hidden">
-  <label for="login">Логин</label>
+  <label for="login">Login</label>
   <input id="login" autocomplete="username" autocapitalize="none" autocorrect="off"
-         spellcheck="false" placeholder="например, ivanov">
-  <div class="hint">Строчные латинские буквы, цифры, дефис и подчёркивание; от 3 до 32 символов.</div>
+         spellcheck="false" placeholder="e.g. ivanov">
+  <div class="hint">Lowercase latin letters, digits, hyphen and underscore; from 3 to 32 characters.</div>
 
-  <label for="password">Пароль</label>
-  <input id="password" type="password" autocomplete="new-password" placeholder="не короче 8 символов">
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="new-password" placeholder="at least 8 characters">
 
-  <label for="repeat">Пароль ещё раз</label>
+  <label for="repeat">Password again</label>
   <input id="repeat" type="password" autocomplete="new-password">
 
-  <button id="submit" type="submit">Создать учётную запись</button>
+  <button id="submit" type="submit">Create the account</button>
 </form>
 
 <div id="message" class="msg hidden"></div>
@@ -55,9 +55,9 @@
 
 const $ = (id) => document.getElementById(id);
 
-// Токен лежит в якоре: браузер не отправляет его на сервер, поэтому он не
-// попадает ни в access-логи прокси, ни в Referer. Достаём его здесь и дальше
-// передаём только в теле POST-запроса.
+// The token sits in the fragment: a browser never sends it to the server, so it
+// lands in neither proxy access logs nor Referer. We pick it up here and pass it
+// on only in the body of a POST request.
 const token = decodeURIComponent(location.hash.replace(/^#/, "").trim());
 
 function say(text, kind) {
@@ -68,7 +68,7 @@ function say(text, kind) {
 
 function fail(text) {
   $("form").classList.add("hidden");
-  $("lead").textContent = "Регистрация недоступна";
+  $("lead").textContent = "Registration is unavailable";
   say(text, "err");
 }
 
@@ -82,27 +82,27 @@ async function post(path, body) {
   return { ok: res.ok, status: res.status, data };
 }
 
-/// Ссылку проверяем до того, как человек заполнит форму: незачем заставлять
-/// его вводить пароль, если приглашение уже погашено.
+/// We check the link before the person fills the form in: there is no reason to
+/// make them type a password if the invite has already been redeemed.
 async function check() {
   if (!token) {
-    fail("В ссылке нет кода приглашения. Похоже, она скопирована не полностью — " +
-         "попросите администратора прислать её заново.");
+    fail("The link carries no invite code. It looks like it was copied only in " +
+         "part — ask the administrator to send it again.");
     return;
   }
   try {
     const { ok, data } = await post("/invites/check", { token });
     if (!ok) {
-      fail(data.message || "Ссылка недействительна.");
+      fail(data.message || "The link is not valid.");
       return;
     }
     const until = new Date(data.expiresAt * 1000);
-    $("lead").textContent = `Приглашение действительно до ${until.toLocaleString("ru-RU")}. ` +
-                            "Придумайте логин и пароль.";
+    $("lead").textContent = `The invite is valid until ${until.toLocaleString()}. ` +
+                            "Choose a login and a password.";
     $("form").classList.remove("hidden");
     $("login").focus();
   } catch (err) {
-    fail("Не удалось связаться с сервером: " + err);
+    fail("Could not reach the server: " + err);
   }
 }
 
@@ -112,7 +112,7 @@ $("form").addEventListener("submit", async (event) => {
   const password = $("password").value;
 
   if (password !== $("repeat").value) {
-    say("Пароли не совпадают.", "err");
+    say("The passwords do not match.", "err");
     return;
   }
 
@@ -120,18 +120,18 @@ $("form").addEventListener("submit", async (event) => {
   try {
     const { ok, data } = await post("/invites/redeem", { token, login, password });
     if (!ok) {
-      say(data.message || "Не удалось создать учётную запись.", "err");
+      say(data.message || "Could not create the account.", "err");
       $("submit").disabled = false;
       return;
     }
-    // Токен на руках, но класть его в localStorage на этой странице незачем:
-    // приложение (или отладочный клиент) войдёт по логину и паролю само.
+    // We hold a token, but there is no point putting it into localStorage on this
+    // page: the app (or the debug client) signs in with login and password itself.
     $("form").classList.add("hidden");
-    $("lead").textContent = "Готово";
-    say(`Учётная запись ${data.userId} создана. Войдите в приложении — ` +
-        "или на отладочной странице по адресу /.", "ok");
+    $("lead").textContent = "Done";
+    say(`The account ${data.userId} has been created. Sign in from the app — ` +
+        "or on the debug page at /.", "ok");
   } catch (err) {
-    say("Не удалось связаться с сервером: " + err, "err");
+    say("Could not reach the server: " + err, "err");
     $("submit").disabled = false;
   }
 });

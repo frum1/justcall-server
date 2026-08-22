@@ -1,4 +1,4 @@
-//! §6: протокол. Тегированный union, поле `type`, camelCase.
+//! §6: the protocol. A tagged union, the `type` field, camelCase.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -49,7 +49,7 @@ pub enum ClientMsg {
 }
 
 impl ClientMsg {
-    /// Для логов: сам `type`, без содержимого (в нём SDP и IP-адреса, §13).
+    /// For the logs: the `type` alone, without the payload (SDP and IPs, §13).
     pub fn kind(&self) -> &'static str {
         match self {
             ClientMsg::Invite { .. } => "invite",
@@ -75,8 +75,8 @@ impl ClientMsg {
     }
 }
 
-/// Сервер в кандидата не смотрит (кроме длины, §13) и передаёт как есть —
-/// незнакомые поля вроде `usernameFragment` переживают пересылку.
+/// The server does not look inside a candidate (beyond its length, §13) and
+/// passes it as is — unknown fields such as `usernameFragment` survive relaying.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IceCandidate {
@@ -152,7 +152,7 @@ pub struct TurnCreds {
     pub ttl_secs: u64,
 }
 
-/// §10: контекст, восстанавливаемый при переподключении.
+/// §10: the context restored on reconnect.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveCall {
@@ -172,21 +172,21 @@ pub enum Role {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallStatus {
-    /// §14: вызываемый офлайн, ему ушёл пуш-будильник. Приглашение придержано
-    /// и уйдёт, как только он поднимет соединение. Не дождались за
-    /// `WAKE_TIMEOUT_SECS` — звонок кончается `ended{unreachable}`.
+    /// §14: the callee is offline and a push wake-up went out. The invite is held
+    /// and is delivered as soon as they bring a connection up. If nothing happens
+    /// within `WAKE_TIMEOUT_SECS`, the call ends with `ended{unreachable}`.
     Waking,
-    /// invite принят, приглашение доставлено, UI ещё не подтверждён.
+    /// invite accepted, the invitation delivered, the UI not yet confirmed.
     Inviting,
-    /// вызываемый прислал `ringing`.
+    /// the callee sent `ringing`.
     Ringing,
-    /// `accept` получен, ждём `connected`.
+    /// `accept` received, waiting for `connected`.
     Connecting,
-    /// медиа идёт.
+    /// media is flowing.
     Active,
 }
 
-// ---------------------------------------------------------------- словари (§6.3)
+// ------------------------------------------------------------ dictionaries (§6.3)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -198,9 +198,9 @@ pub enum Reason {
     Timeout,
     PeerOffline,
     ServerError,
-    /// §14: абонента будили пушем, но он так и не подключился. Отличается от
-    /// `timeout` («телефон зазвонил, трубку не взяли») — клиенту это разные
-    /// строки в журнале звонков.
+    /// §14: the subscriber was woken by push but never connected. Distinct from
+    /// `timeout` ("the phone rang, nobody picked up") — for the client these are
+    /// two different lines in the call log.
     Unreachable,
 }
 
@@ -219,9 +219,9 @@ pub enum ErrorCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClosedReason {
-    /// §5.3: вытеснено новым соединением того же пользователя.
+    /// §5.3: displaced by a new connection of the same user.
     Replaced,
-    /// §13: систематическое превышение лимитов.
+    /// §13: limits exceeded systematically.
     RateLimited,
     ServerShutdown,
 }
