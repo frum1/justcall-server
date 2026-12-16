@@ -16,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 
 use justcall::api;
 use justcall::config::{self, Config, MAX_BODY_BYTES, REQUEST_TIMEOUT};
+use justcall::push::{FcmPush, NoopPush, PushSender};
 use justcall::registry::Registry;
 use justcall::store::Store;
 use justcall::{AppState, ws};
@@ -53,9 +54,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              or send an invite with `justcallctl invite create`"
         );
     }
+    // §14: the wake-up call for an offline subscriber. Without a Firebase
+    // service account a stub remains — and then the client needs a permanent
+    // WebSocket. The key is parsed right here: a broken PEM must fail the start.
+    let push: Arc<dyn PushSender> = match &cfg.fcm {
+        Some(fcm) => Arc::new(FcmPush::new(fcm, Arc::clone(&users))?),
+        None => Arc::new(NoopPush),
+    };
     // The directory is the same store: mutual contacts decide who sees whom.
     let registry = Registry::new(
         Arc::clone(&cfg),
+        push,
         Arc::clone(&users) as Arc<dyn justcall::registry::Directory>,
     );
 
@@ -67,6 +76,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         connect_timeout_secs = cfg.connect_timeout.as_secs(),
         reconnect_grace_secs = cfg.reconnect_grace.as_secs(),
         jwt_ttl_secs = cfg.jwt_ttl_secs,
+        fcm = cfg.fcm.is_some(),
+        wake_timeout_secs = cfg.wake_timeout.as_secs(),
         users_db = %cfg.users_db,
         users = users.count()?,
         "starting"
@@ -232,7 +243,11 @@ fn warn_about_exposure(cfg: &Config, env_file: &Path) {
              the proxy"
         );
     }
-    for path in [env_file, Path::new(&cfg.users_db)] {
+    let mut secret_files = vec![env_file, Path::new(&cfg.users_db)];
+    if let Some(fcm) = &cfg.fcm {
+        secret_files.push(Path::new(&fcm.source_path));
+    }
+    for path in secret_files {
         warn_if_readable_by_others(path);
     }
 }

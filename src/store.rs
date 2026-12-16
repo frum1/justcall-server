@@ -39,6 +39,16 @@ pub const MAX_PASSWORD_LEN: usize = 256;
 /// every number is a claim on a connection with somebody else.
 pub const MAX_CONTACTS: usize = 1000;
 
+/// How many devices of one account the server agrees to wake. Not about space in
+/// the database: an FCM token lives long, reinstalls and firmware changes leave
+/// dead records behind, and without a cap the list grows forever. The extra ones
+/// are evicted by how long ago they were refreshed.
+pub const MAX_PUSH_TOKENS: usize = 10;
+
+/// The push token length ceiling. A real FCM token is about 160–300 characters;
+/// the margin is generous so the constant need not be rewritten after Google.
+pub const MAX_PUSH_TOKEN_LEN: usize = 4096;
+
 /// The key the JWT signing secret is kept under (see [`Store::secret_or_create`]).
 pub const JWT_SECRET_KEY: &str = "jwt_secret";
 
@@ -78,6 +88,29 @@ impl Role {
             // A role outside the dictionary is data corruption; lowering the
             // privileges is safer than handing out somebody else's.
             _ => Role::User,
+        }
+    }
+}
+
+// -------------------------------------------------------------------- platform
+
+/// Where the push token came from. The server does not interpret this value — it
+/// helps the administrator work out "why this phone gets no wake-up call" and
+/// leaves room for APNs, should it ever show up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    Android,
+    Ios,
+    Web,
+}
+
+impl Platform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::Android => "android",
+            Platform::Ios => "ios",
+            Platform::Web => "web",
         }
     }
 }
@@ -376,11 +409,6 @@ impl Store {
                     });
                 }
             }
-            // version 4 — the push subsystem is gone with FCM. The table is
-            // dropped rather than left behind: it holds device tokens for a
-            // service nobody calls any more.
-            conn.execute("DROP TABLE IF EXISTS push_tokens", [])
-                .map_err(|e| self.db(e))?;
         }
 
         // SCHEMA runs on **every** open, not only when the version moved. Every
@@ -715,6 +743,108 @@ impl Store {
         .map_err(|e| self.db(e))
     }
 
+    // ----------------------------------------------------------- push tokens
+
+    /// Binds a push token to an account (§14).
+    ///
+    /// The token is the primary key, and re-registering **moves** it to the new
+    /// account instead of creating a second row: otherwise, once another person
+    /// signs in on the same phone, wake-ups would arrive for both, and one would
+    /// learn about the other's calls.
+    pub fn set_push_token(
+        &self,
+        user: &UserId,
+        token: &str,
+        platform: Platform,
+    ) -> Result<(), StoreError> {
+        let now = now_unix() as i64;
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|e| self.db(e))?;
+
+        tx.execute(
+            "INSERT INTO push_tokens (token, user_id, platform, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(token) DO UPDATE SET user_id = ?2, platform = ?3, updated_at = ?4",
+            params![token, user.as_str(), platform.as_str(), now],
+        )
+        // The only constraint that can fire here is the foreign key: a conflict on
+        // the token itself is handled above, in `ON CONFLICT`.
+        .map_err(|_| StoreError::NoSuchUser {
+            user: user.to_string(),
+        })?;
+
+        // Evicting the extras happens in the same transaction as the insert:
+        // otherwise two concurrent registrations leave more than the cap allows.
+        tx.execute(
+            "DELETE FROM push_tokens
+              WHERE user_id = ?1
+                AND token NOT IN (
+                    SELECT token FROM push_tokens WHERE user_id = ?1
+                     ORDER BY updated_at DESC, token DESC LIMIT ?2
+                )",
+            params![user.as_str(), MAX_PUSH_TOKENS as i64],
+        )
+        .map_err(|e| self.db(e))?;
+
+        tx.commit().map_err(|e| self.db(e))?;
+        Ok(())
+    }
+
+    /// Removes the token on sign-out. `false` means no such token was listed under
+    /// this account; for the endpoint that is not an error.
+    ///
+    /// The account in the condition is mandatory: otherwise somebody else's token
+    /// could be removed by knowing it alone — a ready way to silence their phone.
+    pub fn delete_push_token(&self, user: &UserId, token: &str) -> Result<bool, StoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM push_tokens WHERE user_id = ?1 AND token = ?2",
+            params![user.as_str(), token],
+        )
+        .map(|changed| changed > 0)
+        .map_err(|e| self.db(e))
+    }
+
+    /// Forget a token on FCM's own word (`UNREGISTERED`): the app was removed or
+    /// reinstalled, and the token has no owner any more.
+    pub fn forget_push_token(&self, token: &str) -> Result<bool, StoreError> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM push_tokens WHERE token = ?1", params![token])
+            .map(|changed| changed > 0)
+            .map_err(|e| self.db(e))
+    }
+
+    /// Every device of a subscriber, freshest first: if the wake-up reaches only
+    /// one, let it be the one used most recently.
+    pub fn push_tokens(&self, user: &UserId) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT token FROM push_tokens WHERE user_id = ?1
+                  ORDER BY updated_at DESC, token DESC",
+            )
+            .map_err(|e| self.db(e))?;
+        let rows = stmt
+            .query_map(params![user.as_str()], |row| row.get::<_, String>(0))
+            .map_err(|e| self.db(e))?;
+        rows.map(|row| row.map_err(|e| self.db(e))).collect()
+    }
+
+    /// Is there anyone to wake. A separate query rather than the length of
+    /// [`Store::push_tokens`]: this is asked on every `invite` to an offline
+    /// subscriber, and only a yes/no answer is needed.
+    pub fn has_push_tokens(&self, user: &UserId) -> Result<bool, StoreError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT 1 FROM push_tokens WHERE user_id = ?1 LIMIT 1",
+            params![user.as_str()],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map(|found| found.is_some())
+        .map_err(|e| self.db(e))
+    }
+
     // --------------------------------------------------- server-side secrets
 
     /// A secret the server keeps for itself, created on the first call and
@@ -951,6 +1081,19 @@ CREATE TABLE IF NOT EXISTS invites (
 );
 
 CREATE INDEX IF NOT EXISTS invites_by_created ON invites (created_at DESC);
+
+-- §14: where to send the wake-up when the subscriber is offline. The token is the
+-- primary key: it belongs to the device, and one device runs one account at a
+-- time. Once the account is deleted there is nobody left to wake.
+CREATE TABLE IF NOT EXISTS push_tokens (
+    token      TEXT    PRIMARY KEY,
+    user_id    TEXT    NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
+    platform   TEXT    NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS push_tokens_by_user ON push_tokens (user_id);
 
 -- Secrets the server generated for itself because nobody set them. They belong
 -- to no user and must survive a restart: with docker this file sits on the data

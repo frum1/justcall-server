@@ -9,6 +9,7 @@ pub mod auth;
 pub mod config;
 pub mod errors;
 pub mod proto;
+pub mod push;
 pub mod registry;
 pub mod secrets;
 pub mod store;

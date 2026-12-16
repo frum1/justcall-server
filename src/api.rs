@@ -22,11 +22,12 @@ use crate::AppState;
 use crate::auth::{Identity, UserId, authenticate, issue};
 use crate::config::{
     HASH_WAIT_MAX, INVITE_CREATE_LIMIT, INVITE_CREATE_WINDOW, LOGIN_RATE_LIMIT, LOGIN_RATE_WINDOW,
-    PHONE_CHANGE_LIMIT, PHONE_CHANGE_WINDOW, SELF_INVITE_TTL_SECS,
+    PHONE_CHANGE_LIMIT, PHONE_CHANGE_WINDOW, PUSH_TOKEN_LIMIT, PUSH_TOKEN_WINDOW,
+    SELF_INVITE_TTL_SECS,
 };
 use crate::errors::{ApiError, AuthError, StoreError};
 use crate::proto::{CallId, CallStatus};
-use crate::store::{self, Phone, Role, Store, Verdict};
+use crate::store::{self, MAX_PUSH_TOKEN_LEN, Phone, Platform, Role, Store, Verdict};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -41,6 +42,8 @@ pub fn routes() -> Router<AppState> {
         .route("/me/contacts", get(contacts))
         .route("/me/contacts", post(add_contact))
         .route("/me/contacts", delete(remove_contact))
+        .route("/me/push-token", post(set_push_token))
+        .route("/me/push-token", delete(remove_push_token))
         .route("/users", get(directory))
         .route("/admin/users", get(admin_users))
         .route("/admin/calls", get(admin_calls))
@@ -143,6 +146,9 @@ async fn server_info(
         "admin_display_name": app.cfg.admin_display_name,
         "admin_contact": app.cfg.admin_contact,
         "min_client_version": app.cfg.min_client_version,
+        // §14: can the server wake an offline subscriber by push. `false` leaves
+        // the client a permanent connection, otherwise it cannot be reached.
+        "fcm_supported": app.cfg.fcm.is_some(),
     })))
 }
 
@@ -515,6 +521,113 @@ async fn remove_contact(
         .await?
         .map_err(phone_error)?;
     book(&app, &me.user, Some(removed)).await
+}
+
+// --------------------------------------------------------- /me/push-token
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushTokenRequest {
+    pub token: String,
+    /// Where the token came from. `android` by default: there is no other client
+    /// yet, and making it send an obvious field is pointless.
+    #[serde(default = "default_platform")]
+    pub platform: Platform,
+}
+
+fn default_platform() -> Platform {
+    Platform::Android
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushTokenRemoval {
+    pub token: String,
+}
+
+/// §14: where to send the wake-up when the subscriber is offline.
+///
+/// The token travels **in the body**, not in the path or the query — for the same
+/// reason as an invite token: it has no business in proxy access logs.
+///
+/// This endpoint is where the app picks its mode. Registered a token — the server
+/// wakes it by push; never registered one (or removed it) — the old way stays,
+/// a permanent WebSocket connection.
+async fn set_push_token(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PushTokenRequest>,
+) -> Result<StatusCode, ApiError> {
+    let me = authenticate(&app.cfg, &app.users, &headers, None).await?;
+    let token = push_token(&req.token)?;
+
+    if !app.limiter.allow_with(
+        &format!("push:{}", me.user),
+        PUSH_TOKEN_LIMIT,
+        PUSH_TOKEN_WINDOW,
+    ) {
+        tracing::warn!(user = %me.user, "push token rate limit exceeded");
+        return Err(ApiError::RateLimited);
+    }
+
+    let user = me.user.clone();
+    let platform = req.platform;
+    store_task(&app, move |store| {
+        store.set_push_token(&user, &token, platform)
+    })
+    .await?
+    .map_err(|err| match err {
+        // The account was deleted between authentication and the write — the same
+        // situation as in `profile`, and the same answer.
+        StoreError::NoSuchUser { .. } => AuthError::InvalidToken.into(),
+        other => store_error(other),
+    })?;
+
+    tracing::info!(user = %me.user, platform = platform.as_str(), "push token registered");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removing the token on sign-out: from that moment the phone is no longer woken.
+/// An unknown token is a success too: the endpoint is idempotent, and "no such
+/// token" must not reveal whose it was.
+async fn remove_push_token(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PushTokenRemoval>,
+) -> Result<StatusCode, ApiError> {
+    let me = authenticate(&app.cfg, &app.users, &headers, None).await?;
+    let token = push_token(&req.token)?;
+
+    let user = me.user.clone();
+    let removed = store_task(&app, move |store| store.delete_push_token(&user, &token))
+        .await?
+        .map_err(store_error)?;
+
+    if removed {
+        tracing::info!(user = %me.user, "push token removed");
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The server does not interpret the token — it presents it to FCM as is. The
+/// only check is that it looks like a token at all: a non-empty printable string
+/// of a sane length. Google sifts out the rest.
+fn push_token(raw: &str) -> Result<String, ApiError> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return Err(ApiError::BadRequest("push token is empty".into()));
+    }
+    if token.len() > MAX_PUSH_TOKEN_LEN {
+        return Err(ApiError::BadRequest(format!(
+            "push token is longer than {MAX_PUSH_TOKEN_LEN} bytes"
+        )));
+    }
+    if let Some(bad) = token.chars().find(|c| !c.is_ascii_graphic()) {
+        return Err(ApiError::BadRequest(format!(
+            "push token contains an invalid character {bad:?}"
+        )));
+    }
+    Ok(token.to_owned())
 }
 
 async fn profile(app: &AppState, me: Identity) -> Result<Json<MeResponse>, ApiError> {

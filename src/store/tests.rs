@@ -463,6 +463,113 @@ fn a_contact_list_has_a_ceiling() {
     ));
 }
 
+// --------------------------------------------------------------- push tokens
+
+#[test]
+fn a_push_token_is_bound_to_the_account() {
+    let store = seeded();
+    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
+
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+    store
+        .set_push_token(&uid("alice"), "device-b", Platform::Ios)
+        .unwrap();
+
+    assert!(store.has_push_tokens(&uid("alice")).unwrap());
+    let mut tokens = store.push_tokens(&uid("alice")).unwrap();
+    tokens.sort();
+    assert_eq!(tokens, vec!["device-a", "device-b"]);
+    assert!(store.push_tokens(&uid("root")).unwrap().is_empty());
+}
+
+#[test]
+fn registering_a_token_again_moves_it_instead_of_cloning_it() {
+    let store = seeded();
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+    // The same phone, signed in under another account.
+    store
+        .set_push_token(&uid("root"), "device-a", Platform::Android)
+        .unwrap();
+
+    assert!(
+        store.push_tokens(&uid("alice")).unwrap().is_empty(),
+        "the wake-up must not go to the phone's previous owner"
+    );
+    assert_eq!(store.push_tokens(&uid("root")).unwrap(), vec!["device-a"]);
+}
+
+#[test]
+fn only_the_owner_can_take_a_token_off() {
+    let store = seeded();
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+
+    assert!(
+        !store.delete_push_token(&uid("root"), "device-a").unwrap(),
+        "somebody else's token is not removed by knowing it alone"
+    );
+    assert!(store.has_push_tokens(&uid("alice")).unwrap());
+
+    assert!(store.delete_push_token(&uid("alice"), "device-a").unwrap());
+    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
+    // Removing it twice is not an error: the endpoint is idempotent.
+    assert!(!store.delete_push_token(&uid("alice"), "device-a").unwrap());
+}
+
+#[test]
+fn an_unregistered_token_is_forgotten_without_asking_whose_it_is() {
+    let store = seeded();
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+
+    assert!(store.forget_push_token("device-a").unwrap());
+    assert!(!store.forget_push_token("device-a").unwrap());
+    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
+}
+
+#[test]
+fn the_oldest_devices_fall_off_the_list() {
+    let store = seeded();
+    for n in 0..MAX_PUSH_TOKENS + 3 {
+        store
+            .set_push_token(&uid("alice"), &format!("device-{n:02}"), Platform::Android)
+            .unwrap();
+    }
+
+    let tokens = store.push_tokens(&uid("alice")).unwrap();
+    assert_eq!(tokens.len(), MAX_PUSH_TOKENS);
+    // The oldest are evicted: the first three registrations.
+    assert!(!tokens.contains(&"device-00".to_string()));
+    assert!(tokens.contains(&"device-12".to_string()));
+}
+
+#[test]
+fn a_token_cannot_outlive_its_account() {
+    let store = seeded();
+    store
+        .set_push_token(&uid("alice"), "device-a", Platform::Android)
+        .unwrap();
+    store.remove(&uid("alice")).unwrap();
+
+    assert!(!store.has_push_tokens(&uid("alice")).unwrap());
+    assert!(!store.forget_push_token("device-a").unwrap());
+}
+
+#[test]
+fn a_token_of_a_missing_user_is_refused() {
+    let store = seeded();
+    assert!(matches!(
+        store.set_push_token(&uid("nobody"), "device-a", Platform::Android),
+        Err(StoreError::NoSuchUser { .. })
+    ));
+}
+
 // ------------------------------------------------------- server-side secrets
 
 #[test]

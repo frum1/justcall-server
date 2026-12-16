@@ -1217,6 +1217,9 @@ async fn server_info_reflects_configured_identity() {
             "admin_display_name": "Frum",
             "admin_contact": "@frum_tg",
             "min_client_version": 3,
+            // FCM is not configured in the tests: a permanent connection is all
+            // the client has.
+            "fcm_supported": false,
         })
     );
 }
@@ -1713,6 +1716,111 @@ async fn contacts_need_a_token() {
         let body = json!({ "phone": "79001234567" });
         let (status, _) = server.request(method, path, None, Some(body)).await;
         assert_eq!(status, 401, "{method} {path}");
+    }
+}
+
+// -------------------------------------------------------------- push tokens
+
+#[tokio::test]
+async fn a_push_token_is_registered_and_taken_back() {
+    let server = Server::start().await;
+    let token = server.token("alice").await;
+
+    let (status, body) = server
+        .request(
+            "POST",
+            "/me/push-token",
+            Some(&token),
+            Some(json!({ "token": "device-alice-1", "platform": "android" })),
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+
+    // A repeat is not an error: FCM rotates the token whenever it likes, and the
+    // client sends it on every sign-in.
+    let (status, _) = server
+        .request(
+            "POST",
+            "/me/push-token",
+            Some(&token),
+            Some(json!({ "token": "device-alice-1", "platform": "android" })),
+        )
+        .await;
+    assert_eq!(status, 204);
+
+    // The platform is optional: there is no other client yet.
+    let (status, _) = server
+        .request(
+            "POST",
+            "/me/push-token",
+            Some(&token),
+            Some(json!({ "token": "device-alice-2" })),
+        )
+        .await;
+    assert_eq!(status, 204);
+
+    let (status, _) = server
+        .request(
+            "DELETE",
+            "/me/push-token",
+            Some(&token),
+            Some(json!({ "token": "device-alice-1" })),
+        )
+        .await;
+    assert_eq!(status, 204);
+
+    // Removing an unknown token is a success too: the endpoint is idempotent, and
+    // "no such token" must not reveal whose it is.
+    let (status, _) = server
+        .request(
+            "DELETE",
+            "/me/push-token",
+            Some(&token),
+            Some(json!({ "token": "device-of-someone-else" })),
+        )
+        .await;
+    assert_eq!(status, 204);
+}
+
+#[tokio::test]
+async fn a_push_token_is_checked_before_it_reaches_the_database() {
+    let server = Server::start().await;
+    let token = server.token("bob").await;
+
+    for bad in [json!(""), json!("   "), json!("with a space inside")] {
+        let (status, body) = server
+            .request(
+                "POST",
+                "/me/push-token",
+                Some(&token),
+                Some(json!({ "token": bad })),
+            )
+            .await;
+        assert_eq!(status, 400, "{bad} → {body}");
+        assert_eq!(body["code"], json!("bad_request"));
+    }
+
+    // An unknown platform is cut off while parsing the request.
+    let (status, _) = server
+        .request(
+            "POST",
+            "/me/push-token",
+            Some(&token),
+            Some(json!({ "token": "device-bob-1", "platform": "symbian" })),
+        )
+        .await;
+    assert_eq!(status, 422);
+
+    for method in ["POST", "DELETE"] {
+        let (status, _) = server
+            .request(
+                method,
+                "/me/push-token",
+                None,
+                Some(json!({ "token": "device-bob-1" })),
+            )
+            .await;
+        assert_eq!(status, 401, "{method} without a token");
     }
 }
 

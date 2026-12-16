@@ -4,10 +4,14 @@
 //! debugging on mobile networks.
 
 use std::env;
+use std::fmt;
+use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
+
+use serde::Deserialize;
 
 use crate::errors::ConfigError;
 use crate::secrets;
@@ -57,6 +61,53 @@ pub struct Config {
     /// The lowest client version the server still serves: the app uses it to
     /// decide whether it is time to offer an update.
     pub min_client_version: u32,
+    /// Access to FCM (§14), read from the service account file (see
+    /// [`fcm_from_file`]). `None` means there is no file, push is off and the
+    /// server behaves as before: an offline subscriber cannot be reached. The
+    /// client learns about it from `fcm_supported` in `GET /server-info`.
+    pub fcm: Option<FcmConfig>,
+    /// How long to wait for a push-woken client to bring a connection up.
+    /// The caller hears ringing all that time, hence tens of seconds: a cold
+    /// app start from a data message takes single-digit seconds.
+    ///
+    /// Unrelated to `ring_timeout`: as soon as the invitation is delivered the
+    /// ringing budget starts over — that is when the callee's phone starts
+    /// ringing in the first place.
+    pub wake_timeout: Duration,
+    /// How long a *connected* callee may leave an `incoming` without `ringing`
+    /// before a push is sent as well (§14). Android freezes a backgrounded app
+    /// without closing its socket, so for up to `ws_pong_timeout` the server
+    /// takes a sleeping phone for an online one.
+    pub push_nudge: Duration,
+}
+
+/// A Firebase service account: with it the server issues itself an OAuth token
+/// for FCM HTTP v1 (§14). The parsed subset of the fields of `firebase.json` —
+/// the file the Firebase Console hands out, ready to use, under "Generate new
+/// private key" (see [`fcm_from_file`]).
+#[derive(Clone)]
+pub struct FcmConfig {
+    pub project_id: String,
+    pub client_email: String,
+    /// The service account private key in PEM. Never handed out, never written
+    /// to the logs — hence the hand-written `Debug` below.
+    pub private_key: String,
+    /// The path the file was read from — not a secret, needed only so that
+    /// `main` can check its permissions (the same as for `.env`).
+    pub source_path: String,
+}
+
+impl fmt::Debug for FcmConfig {
+    /// The whole config lands in the log when debugging; the private key must
+    /// never end up there under any circumstances.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FcmConfig")
+            .field("project_id", &self.project_id)
+            .field("client_email", &self.client_email)
+            .field("private_key", &"<redacted>")
+            .field("source_path", &self.source_path)
+            .finish()
+    }
 }
 
 impl Config {
@@ -173,6 +224,9 @@ impl Config {
             admin_display_name: optional("ADMIN_DISPLAY_NAME").unwrap_or_else(|| "admin".into()),
             admin_contact: optional("ADMIN_CONTACT"),
             min_client_version: parse_or("MIN_CLIENT_VERSION", "1")?,
+            fcm: fcm_from_file()?,
+            wake_timeout: secs(parse_or("WAKE_TIMEOUT_SECS", "20")?),
+            push_nudge: secs(parse_or("PUSH_NUDGE_SECS", "3")?),
         };
 
         if cfg.ws_pong_timeout <= cfg.ws_ping_interval {
@@ -217,8 +271,72 @@ impl Config {
             admin_display_name: "admin".into(),
             admin_contact: None,
             min_client_version: 1,
+            fcm: None,
+            wake_timeout: Duration::from_secs(20),
+            push_nudge: Duration::from_secs(3),
         }
     }
+}
+
+/// The service account path when `FCM_SERVICE_ACCOUNT_FILE` is unset: it is
+/// enough to drop the file the Firebase Console gives you under "Generate new
+/// private key" next to the server, without renaming it.
+pub const DEFAULT_FCM_SERVICE_ACCOUNT_FILE: &str = "./firebase.json";
+
+/// The Firebase service account is read whole from the JSON file — the very one
+/// downloaded from Firebase Console → Project settings → Service accounts →
+/// "Generate new private key", with no manual editing at all: no splitting it
+/// into three variables, no escaping the newlines of the key for `.env`.
+///
+/// No path set explicitly and no file in the default place — push is silently
+/// off: `fcm_supported: false`, the server behaves as before. But if
+/// `FCM_SERVICE_ACCOUNT_FILE` is set explicitly and the file is missing or does
+/// not parse, that is a typo, not "push is not wanted" — staying silent here
+/// means a week of hunting for why push is off.
+fn fcm_from_file() -> Result<Option<FcmConfig>, ConfigError> {
+    let explicit = optional("FCM_SERVICE_ACCOUNT_FILE");
+    let path = explicit
+        .clone()
+        .unwrap_or_else(|| DEFAULT_FCM_SERVICE_ACCOUNT_FILE.to_owned());
+
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if explicit.is_none() && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(ConfigError::Invalid {
+                key: "FCM_SERVICE_ACCOUNT_FILE",
+                msg: format!("{path}: {err}"),
+            });
+        }
+    };
+
+    let account: ServiceAccountFile =
+        serde_json::from_str(&raw).map_err(|err| ConfigError::Invalid {
+            key: "FCM_SERVICE_ACCOUNT_FILE",
+            msg: format!("{path}: {err}"),
+        })?;
+
+    Ok(Some(FcmConfig {
+        project_id: account.project_id,
+        client_email: account.client_email,
+        private_key: account.private_key,
+        source_path: path,
+    }))
+}
+
+/// The subset of `firebase.json` fields the server needs. The rest (`type`,
+/// `private_key_id`, `client_id`, `token_uri`…) are not parsed — `serde` simply
+/// ignores them.
+#[derive(Deserialize)]
+struct ServiceAccountFile {
+    project_id: String,
+    client_email: String,
+    /// In the JSON itself the newlines are already real (`\n` in the source is
+    /// JSON escaping, not two literal characters), so `serde` unfolds the key
+    /// into a valid PEM with no extra processing.
+    private_key: String,
 }
 
 /// The default path shared by the server and `justcallctl`.
@@ -253,6 +371,20 @@ pub const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
 pub const PHONE_CHANGE_LIMIT: usize = 5;
 pub const PHONE_CHANGE_WINDOW: Duration = Duration::from_secs(3600);
 
+/// Push token registrations per user per window. A client does this rarely — on
+/// sign-in and when FCM rotates the token — but the database write is cheap
+/// enough to be worth abusing.
+pub const PUSH_TOKEN_LIMIT: usize = 20;
+pub const PUSH_TOKEN_WINDOW: Duration = Duration::from_secs(3600);
+
+/// The time ceiling for one request to Google (OAuth and sending a push). Without
+/// it a hung response holds a blocking-pool thread, and a call holds the ringing.
+pub const FCM_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long before the deadline the server treats an OAuth token as stale. The
+/// margin covers the trip to Google and clock skew.
+pub const OAUTH_TOKEN_SLACK: Duration = Duration::from_secs(60);
+
 /// How many argon2 hashes run at once. Each is tens of milliseconds and 19 MB;
 /// without a ceiling a stream of sign-ins and registrations eats both CPU and
 /// memory (tokio's blocking pool goes up to 512 threads by default).
@@ -280,6 +412,10 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 /// §13: hard limits, not exposed to the config.
 pub const MAX_SDP_BYTES: usize = 32 * 1024;
 pub const MAX_CANDIDATE_BYTES: usize = 1024;
+
+/// How many of the caller's ICE candidates are kept for a callee being woken
+/// (§14). A phone gathers a dozen or two; the rest is somebody filling memory.
+pub const MAX_HELD_CANDIDATES: usize = 64;
 /// invites from one user per minute.
 pub const INVITE_RATE_LIMIT: usize = 10;
 pub const INVITE_RATE_WINDOW: Duration = Duration::from_secs(60);
